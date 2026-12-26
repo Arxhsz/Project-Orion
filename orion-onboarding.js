@@ -13,7 +13,8 @@ const OrionOnboarding = (function() {
             title: 'Search Navigation',
             description: 'Search for any city, landmark, coordinates, or region to instantly navigate the globe. Try searching for "New York" or "35.6762, 139.6503" to jump to specific locations.',
             target: '#searchForm',
-            position: 'right',
+            fallbackTarget: '.orion-mobile-search',
+            position: 'bottom',
             cameraFly: null,
             scrollCommandPanelTop: true
         },
@@ -468,7 +469,7 @@ const OrionOnboarding = (function() {
     }
 
     function scrollerClipRect(scroller) {
-        var screenPadding = 20;
+        var screenPadding = 4;
 
         if (!scroller) {
             return {
@@ -617,7 +618,7 @@ const OrionOnboarding = (function() {
         }
 
         if (!rect || rect.width < 8 || rect.height < 8) {
-            spotlight.style.opacity = '0';
+            spotlight.classList.remove('is-visible');
             return;
         }
 
@@ -625,7 +626,7 @@ const OrionOnboarding = (function() {
         spotlight.style.top = rect.top + 'px';
         spotlight.style.width = rect.width + 'px';
         spotlight.style.height = rect.height + 'px';
-        spotlight.style.opacity = '1';
+        spotlight.classList.add('is-visible');
     }
 
     function clearTutorialHighlights() {
@@ -765,8 +766,8 @@ const OrionOnboarding = (function() {
                     ${sectionsHTML}
                 </div>
                 <div class="modal-footer">
-                    <button class="orion-btn orion-btn-close" id="changelogContinue">
-                        <span class="close-icon">×</span>
+                    <button class="orion-btn orion-btn-close" id="changelogContinue" type="button" aria-label="Close changelog">
+                        <span class="close-icon" aria-hidden="true"></span>
                     </button>
                 </div>
             </div>
@@ -857,7 +858,8 @@ const OrionOnboarding = (function() {
         if (step.highlightMultiple && Array.isArray(step.highlightMultiple)) {
             selectors = step.highlightMultiple.slice();
         } else if (step.target) {
-            selectors = [step.target];
+            var target = document.querySelector(step.target);
+            selectors = [step.fallbackTarget && !target?.getClientRects().length ? step.fallbackTarget : step.target];
         }
 
         if (!selectors.length) {
@@ -879,8 +881,7 @@ const OrionOnboarding = (function() {
 
         applySpotlightRect(rectsForSelectors(selectors, step));
 
-        var posTarget = step.highlightMultiple ? step.highlightMultiple[0] : step.target;
-        positionCard(posTarget, step.position, step.cardOffsetRight);
+        positionCard(selectors[0], step.position, step.cardOffsetRight);
 
         if (viewer && typeof viewer.resize === 'function') {
             viewer.resize();
@@ -988,7 +989,12 @@ const OrionOnboarding = (function() {
     function positionCard(selector, position, extraOffsetRight) {
         const target = document.querySelector(selector);
         const card = document.querySelector('.onboarding-card');
-        if (!target || !card) return;
+        if (!card) return;
+        if (!target?.getClientRects().length) {
+            card.style.left = (window.innerWidth - card.offsetWidth) / 2 + 'px';
+            card.style.top = (window.innerHeight - card.offsetHeight) / 2 + 'px';
+            return;
+        }
 
         const rect = target.getBoundingClientRect();
         const cardRect = card.getBoundingClientRect();

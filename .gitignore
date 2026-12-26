@@ -36,3 +36,6 @@ node_modules/
 Thumbs.db
 
 _site/
+
+# Python virtual environments
+/.venv*/

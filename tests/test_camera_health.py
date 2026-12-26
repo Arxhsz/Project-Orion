@@ -1,4 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 import io
+import threading
+import time
 import unittest
 from unittest.mock import patch
 import camera_health
@@ -26,3 +29,29 @@ class HealthTests(unittest.TestCase):
         with patch('camera_health.urlopen') as request:
             result = camera_health.check_camera({'id':'still','stream_type':'snapshot','snapshot_url':'https://agency.example/image.jpg'})
             self.assertEqual(result['status'],'UNKNOWN');request.assert_not_called()
+
+    def test_slow_camera_does_not_block_other_cameras_and_same_id_shares_probe(self):
+        started = threading.Event()
+        release = threading.Event()
+        slow = {"id": "slow"}
+        fast = {"id": "fast"}
+
+        def probe(camera, camera_id):
+            if camera_id == "slow":
+                started.set()
+                if not release.wait(3):
+                    raise TimeoutError("Test did not release slow probe")
+            return {"status": "UNKNOWN", "id": camera_id, "last_checked": int(time.time())}
+
+        with patch.object(camera_health, "_probe_camera", side_effect=probe) as upstream:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                try:
+                    first = pool.submit(camera_health.check_camera, slow)
+                    self.assertTrue(started.wait(1))
+                    duplicate = pool.submit(camera_health.check_camera, slow)
+                    independent = pool.submit(camera_health.check_camera, fast)
+                    self.assertEqual("fast", independent.result(timeout=1)["id"])
+                finally:
+                    release.set()
+                self.assertEqual(first.result(timeout=1), duplicate.result(timeout=1))
+            self.assertEqual(2, upstream.call_count)

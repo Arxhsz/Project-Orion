@@ -72,11 +72,28 @@
 
     var activeSurface = 'map';
     var commandDock;
+    var mobileNav;
     function setDockActive(route) {
       if (!commandDock) return;
       commandDock.querySelectorAll('[data-route]').forEach(function (control) {
-        control.classList.toggle('is-active', control.dataset.route === route);
+        var selected = control.dataset.route === route;
+        control.classList.toggle('is-active', selected);
+        control.setAttribute('aria-pressed', String(selected));
       });
+      if (mobileNav) {
+        var mobileRoute = ['map', 'intel', 'timeline', 'layers', 'controls'].includes(route)
+          ? route : (route === 'search' ? 'map' : 'layers');
+        mobileNav.querySelectorAll('[data-route]').forEach(function (control) {
+          var selected = control.dataset.route === mobileRoute;
+          control.classList.toggle('is-active', selected);
+          control.setAttribute('aria-pressed', String(selected));
+        });
+      }
+      if (cameraBrowser) {
+        cameraBrowser.hidden = route !== 'cameras';
+        if (!cameraBrowser.hidden) refreshCameraBrowser();
+      }
+      selectHeaderView(route === 'intel' ? dataView : ['layers', 'cameras', 'infrastructure'].includes(route) ? layersView : globeView);
     }
 
     function openSurface(surface) {
@@ -148,6 +165,7 @@
     function selectHeaderView(selected) {
       viewSwitcher.querySelectorAll('button').forEach(function (candidate) {
         candidate.classList.toggle('is-active', candidate === selected);
+        candidate.setAttribute('aria-pressed', String(candidate === selected));
       });
     }
     globeView.addEventListener('click', function () { selectHeaderView(globeView); });
@@ -253,6 +271,7 @@
     function updateLayerCounts() {
       var count = activeLayerCount();
       headerLayerBadge.textContent = String(count);
+      headerLayerBadge.hidden = count === 0;
       dockLayerBadge.textContent = String(count);
       layersView.setAttribute('aria-label', 'Open layers, ' + count + ' active');
       dockLayers.setAttribute('aria-label', 'Layer library, ' + count + ' active');
@@ -366,6 +385,7 @@
         list.appendChild(empty);
       }
       feedPopover.replaceChildren(header, list);
+      if (backendHealth?.textContent) feedPopover.appendChild(backendHealth);
     }
 
     function updateFeedStatus() {
@@ -386,6 +406,23 @@
       feedPopover.hidden = !feedPopover.hidden;
       dataStatusButton.setAttribute('aria-expanded', String(!feedPopover.hidden));
       updateFeedStatus();
+    });
+    var backendHealth = document.createElement('p');
+    backendHealth.className = 'orion-backend-health';
+    dataStatusButton.addEventListener('click', async function () {
+      if (feedPopover.hidden || new URLSearchParams(location.search).has('orionStatic')) return;
+      var local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+      if (!local) return;
+      try {
+        var data = await OrionLocalApi.providerStatus(null, { signal: AbortSignal.timeout(3500) });
+        backendHealth.textContent = data.feeds.map(function (feed) {
+          return feed.id + ': ' + feed.status + (feed.age_seconds == null ? '' : ' · ' + Math.floor(feed.age_seconds / 60) + ' min');
+        }).join(' / ');
+        backendHealth.hidden = feedPopover.hidden;
+        feedPopover.appendChild(backendHealth);
+      } catch (error) {
+        backendHealth.remove();
+      }
     });
     feedPopover.addEventListener('click', function (event) { event.stopPropagation(); });
     document.addEventListener('click', function () {
@@ -432,6 +469,7 @@
         mode: document.getElementById('weatherMapModeSelect').value,
         t: document.getElementById('timelineRange').value
       });
+      if (window.appState?.date instanceof Date) params.set("at", String(+window.appState.date));
       return window.location.origin + window.location.pathname + window.location.search + '#orion&' + params.toString();
     }
 
@@ -455,7 +493,6 @@
       button({ icon: 'minus', fallback: '-', label: 'Zoom out', action: function () { withViewer(function (viewer) { viewer.camera.zoomOut(viewer.camera.positionCartographic.height * 0.34); }); } }),
       button({ icon: 'house', fallback: 'H', label: 'Reset globe view', action: function () { document.getElementById('homeButton').click(); } }),
       button({ icon: 'locate-fixed', fallback: '@', label: 'Use live location', action: function () { document.getElementById('liveLocationToggle').click(); } }),
-      button({ icon: 'layers-3', fallback: 'L', label: 'Open map layers', action: function () { activateWorkspace('layers'); } }),
       button({ icon: 'link', fallback: '#', label: 'Copy shareable view link', action: copyViewLink })
     );
     appShell.appendChild(mapTools);
@@ -466,16 +503,20 @@
       var latitude = Number(params.get('lat'));
       var longitude = Number(params.get('lon'));
       var height = Number(params.get('h'));
-      if (Number.isFinite(latitude) && Number.isFinite(longitude) && Number.isFinite(height)) {
+      if (['lat', 'lon', 'h'].every(function (key) { return params.get(key)?.trim(); }) &&
+          Number.isFinite(latitude) && Math.abs(latitude) <= 90 &&
+          Number.isFinite(longitude) && Math.abs(longitude) <= 180 && Number.isFinite(height)) {
         window.viewer.camera.setView({ destination: Cesium.Cartesian3.fromDegrees(longitude, latitude, Math.max(1000, height)) });
       }
-      (params.get('layers') || '').split(',').filter(Boolean).forEach(function (id) {
-        var input = document.getElementById(id);
-        if (input && !input.checked) {
-          input.checked = true;
+      if (params.has('layers')) {
+        var layers = new Set(params.get('layers').split(','));
+        document.querySelectorAll('.platform-block input[type="checkbox"]').forEach(function (input) {
+          var enabled = layers.has(input.id);
+          if (input.checked === enabled) return;
+          input.checked = enabled;
           input.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-      });
+        });
+      }
       if (params.has('labels')) {
         var labels = document.getElementById('layerLabels');
         var enabled = params.get('labels') === '1';
@@ -491,7 +532,10 @@
           weatherMode.dispatchEvent(new Event('change', { bubbles: true }));
         }
       }
-      if (params.has('t')) {
+      var absoluteTime = Number(params.get('at'));
+      if (params.has('at') && Number.isFinite(absoluteTime) && window.OrionMapTools?.setTime) {
+        window.OrionMapTools.setTime(new Date(absoluteTime));
+      } else if (params.has('t')) {
         var range = document.getElementById('timelineRange');
         var value = Math.min(Number(range.max), Math.max(Number(range.min), Number(params.get('t'))));
         if (Number.isFinite(value)) {
@@ -501,6 +545,7 @@
       }
     }
 
+    window.OrionMapShare = { build: buildShareUrl, restore: restoreSharedView };
     var sharedStateReady = false;
     var shareSyncTimer = null;
     function scheduleSharedStateSync() {
@@ -523,30 +568,68 @@
       control.addEventListener(control.id === 'timelineRange' ? 'input' : 'change', scheduleSharedStateSync);
     });
 
-    var mobileNav = document.createElement('nav');
+    mobileNav = document.createElement('nav');
     mobileNav.className = 'orion-mobile-nav';
     mobileNav.setAttribute('aria-label', 'Mobile navigation');
 
-    function openMobileSurface(surface) {
-      openSurface(surface);
-    }
-
     [
-      ['Map', 'globe-2', 'O', function () { openMobileSurface('map'); }],
-      ['Layers', 'layers-3', 'L', function () { openMobileSurface('command'); activateWorkspace('layers'); }],
-      ['Intel', 'radar', 'I', function () { openMobileSurface('intel'); }],
-      ['Time', 'clock-3', 'T', function () { openMobileSurface('timeline'); }],
-      ['More', 'menu', 'M', function () { openMobileSurface('command'); activateWorkspace('controls'); }]
+      ['map', 'Map', 'globe-2', 'O', function () { openSurface('map'); }],
+      ['layers', 'Layers', 'layers-3', 'L', function () { activateWorkspace('layers'); }],
+      ['intel', 'Intel', 'radar', 'I', function () { openSurface('intel'); }],
+      ['timeline', 'Time', 'clock-3', 'T', function () { openSurface('timeline'); }],
+      ['controls', 'More', 'menu', 'M', function () { activateWorkspace('controls'); }]
     ].forEach(function (item) {
-      var navItem = button({ className: 'orion-mobile-nav-item', text: item[0], icon: item[1], fallback: item[2], label: item[0], action: item[3] });
-      navItem.addEventListener('click', function () {
-        mobileNav.querySelectorAll('button').forEach(function (candidate) { candidate.classList.remove('is-active'); });
-        navItem.classList.add('is-active');
-      });
+      var navItem = button({ className: 'orion-mobile-nav-item', text: item[1], icon: item[2], fallback: item[3], label: item[1], action: item[4] });
+      navItem.dataset.route = item[0];
       mobileNav.appendChild(navItem);
     });
-    mobileNav.firstElementChild.classList.add('is-active');
     appShell.appendChild(mobileNav);
+    setDockActive('map');
+
+    var cameraBrowser = document.createElement('section');
+    cameraBrowser.className = 'orion-camera-browser';
+    cameraBrowser.hidden = true;
+    cameraBrowser.innerHTML = '<h3>Cameras in view</h3><label>Filter cameras <input type="search" placeholder="City, road or provider"></label>' +
+      '<label><input type="checkbox"> Saved only</label><p role="status"></p><ul></ul>';
+    var layerWorkspace = document.getElementById('workspace-layers');
+    layerWorkspace.prepend(button({ className: 'ghost-command orion-camera-directory', text: 'Browse cameras', action: function () {
+      activateWorkspace('layers', { query: 'camera', route: 'cameras', title: 'CameraNet' });
+    } }), cameraBrowser);
+    var cameraSearch = cameraBrowser.querySelector('input[type="search"]');
+    var savedOnly = cameraBrowser.querySelector('input[type="checkbox"]');
+    var cameraResults = cameraBrowser.querySelector('ul');
+    function refreshCameraBrowser() {
+      if (cameraBrowser.hidden) return;
+      var toggle = document.getElementById('platformCameras');
+      var saved = new Set();
+      try { saved = new Set(JSON.parse(localStorage.getItem('orion_camera_favorites') || '[]').map(String)); } catch (error) {}
+      var terms = cameraSearch.value.trim().toLowerCase().split(/\s+/);
+      var matches = (window.CameraNet?.getSelectableCameras() || []).filter(function (camera) {
+        var searchable = [camera.name, camera.city, camera.state, camera.road, camera.provider].join(' ').toLowerCase();
+        return (!savedOnly.checked || saved.has(String(camera.id))) &&
+          terms.every(function (term) { return searchable.includes(term); });
+      });
+      cameraBrowser.querySelector('[role="status"]').textContent = !toggle.checked ? 'Turn on CameraNet to browse live feeds.' :
+        matches.length ? (matches.length > 40 ? 'Showing 40 of ' + matches.length : matches.length) + ' matching cameras' :
+        'No matching cameras loaded. Pan or zoom to another area.';
+      cameraResults.replaceChildren(...matches.slice(0, 40).map(function (camera) {
+        var item = document.createElement('li');
+        var choice = button({ text: camera.name || 'Camera', action: function () {
+          if (CameraNet.selectCameraById(window.viewer, camera.id)) openSurface('map');
+        } });
+        var meta = document.createElement('small');
+        meta.textContent = [camera.city || camera.state, camera.provider].filter(Boolean).join(' · ');
+        choice.appendChild(meta);
+        item.appendChild(choice);
+        return item;
+      }));
+    }
+    cameraBrowser.addEventListener('input', refreshCameraBrowser);
+    document.getElementById('platformCameras').addEventListener('change', refreshCameraBrowser);
+    document.addEventListener('orion:cameras-updated', refreshCameraBrowser);
+    document.getElementById('workspace-tab-layers').addEventListener('click', function () {
+      cameraBrowser.hidden = true;
+    });
 
     var compactViewport = window.matchMedia('(max-width: 760px)');
     function normalizeCompactShell() {
@@ -565,7 +648,7 @@
     }
 
     document.addEventListener('keydown', function (event) {
-      var editable = event.target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(event.target.tagName);
+      var editable = event.target instanceof Element && event.target.closest('input, select, textarea, [contenteditable], [role=slider]');
       if (event.key === 'Escape') {
         document.body.classList.remove('orion-search-open');
         feedPopover.hidden = true;
@@ -610,7 +693,13 @@
       decorateSurfaceButtons();
       ['commandPanelToggle', 'telemetryPanelToggle', 'timelineHudToggle'].forEach(function (id) {
         var control = document.getElementById(id);
-        if (control) control.addEventListener('click', function () { window.requestAnimationFrame(decorateSurfaceButtons); });
+        if (control) control.addEventListener('click', function () {
+          window.requestAnimationFrame(function () {
+            decorateSurfaceButtons();
+            if (commandPanel.classList.contains('collapsed') && telemetryPanel.classList.contains('collapsed') &&
+                timeline.classList.contains('collapsed') && activeSurface !== 'map') setDockActive('map');
+          });
+        });
       });
     }, { once: true });
   });

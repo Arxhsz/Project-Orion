@@ -1,10 +1,12 @@
-import { chromium } from 'playwright';
+import { chromium, webkit } from 'playwright';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 const macChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const executablePath = process.env.ORION_BROWSER_EXECUTABLE || (fs.existsSync(macChrome) ? macChrome : undefined);
-const browser = await chromium.launch({ executablePath, headless: true });
+const browser = process.env.ORION_BROWSER === "webkit"
+  ? await webkit.launch()
+  : await chromium.launch({ executablePath, headless: true });
 const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, permissions: ['clipboard-read', 'clipboard-write'] });
 const page = await context.newPage();
 const errors = [];
@@ -94,6 +96,12 @@ try {
   await page.waitForFunction(() => document.querySelector('.orion-data-status .orion-button-label').textContent.includes('delayed'));
   await page.getByRole('button', { name: 'Map', exact: true }).click();
 
+  await page.getByRole('button', { name: 'Hide all panels' }).focus();
+  await page.keyboard.press('Space');
+  await page.getByRole('button', { name: 'Show panels' }).waitFor();
+  await page.keyboard.press('Space');
+  await page.getByRole('button', { name: 'Hide all panels' }).waitFor();
+
   const beforeZoom = await page.evaluate(() => viewer.camera.positionCartographic.height);
   await page.getByRole('button', { name: 'Zoom in', exact: true }).click();
   await page.waitForFunction(before => viewer.camera.positionCartographic.height < before, beforeZoom);
@@ -120,6 +128,21 @@ try {
   assert.equal(await page.locator('#searchInput').evaluate(element => document.activeElement === element), true);
   assert.equal(await page.locator('.orion-dock-button[data-route="search"]').evaluate(element => element.classList.contains('is-active')), true);
   await page.screenshot({ path: 'artifacts/orion-shell-desktop.png' });
+
+  await page.setViewportSize({ width: 900, height: 750 });
+  const switcher = page.locator('.orion-view-switcher');
+  assert.equal(await switcher.locator('.orion-count-badge').isVisible(), false);
+  const compactButtons = await switcher.locator('button').evaluateAll(buttons =>
+    buttons.map(button => button.getBoundingClientRect().toJSON()));
+  assert.ok(compactButtons.every(bounds => bounds.width === compactButtons[0].width));
+  assert.ok(compactButtons.every((bounds, i) => i === 0 || bounds.left > compactButtons[i - 1].right));
+  const cameraLayer = page.locator('#platformCameras');
+  await cameraLayer.evaluate(input => input.click());
+  const layerButtonBounds = await switcher.getByRole('button', { name: 'Open layers, 1 active' }).boundingBox();
+  const badge = await switcher.locator('.orion-count-badge').boundingBox();
+  assert.ok(badge.x >= layerButtonBounds.x && badge.x + badge.width <= layerButtonBounds.x + layerButtonBounds.width);
+  await switcher.screenshot({ path: "artifacts/orion-compact-switcher.png" });
+  await cameraLayer.evaluate(input => input.click());
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.evaluate(() => {
@@ -155,6 +178,34 @@ try {
   assert.ok(mobile.header.bottom <= mobile.inspector.top, JSON.stringify(mobile));
   assert.ok(mobile.inspector.bottom <= mobile.nav.top, JSON.stringify(mobile));
   await page.screenshot({ path: 'artifacts/orion-shell-mobile.png' });
+  await page.getByRole('button', { name: 'Close intelligence' }).click();
+  await page.waitForFunction(() => document.querySelector('.orion-mobile-nav [data-route="map"]').getAttribute('aria-pressed') === 'true');
+
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.locator('.orion-mobile-nav').getByRole('button', { name: 'Time', exact: true }).click();
+  assert.equal(await page.locator('.orion-mobile-nav [data-route="timeline"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('#timelineHud').evaluate(element => element.scrollWidth <= element.clientWidth), true);
+  const transportBounds = await page.locator('.transport-button').evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().toJSON()));
+  assert.ok(transportBounds.every((bounds, i) => i === 0 || bounds.left >= transportBounds[i - 1].right));
+  await page.screenshot({ path: 'artifacts/orion-shell-mobile-timeline.png' });
+
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.getByRole('button', { name: 'Explore', exact: true }).click();
+  await page.locator('#compareToggle').click();
+  await page.keyboard.press('Escape');
+  const handle = page.getByRole('slider', { name: 'Imagery comparison split' });
+  await handle.focus();
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await handle.getAttribute('aria-valuenow'), '51');
+  assert.equal(await page.locator('#splitRange').inputValue(), '0.51');
+  const bounds = await handle.boundingBox();
+  await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(1440 * 0.68, bounds.y + bounds.height / 2, { steps: 5 });
+  await page.mouse.up();
+  assert.equal(await handle.getAttribute('aria-valuenow'), '68');
+  assert.equal(await page.evaluate(() => viewer.scene.splitPosition), 0.68);
+  await page.screenshot({ path: 'artifacts/orion-shell-comparison.png' });
 
   assert.deepEqual(errors, []);
   console.log('Map-first shell, map tools, share state, and responsive navigation passed.');

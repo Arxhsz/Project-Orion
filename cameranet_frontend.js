@@ -518,6 +518,7 @@
         return;
       }
       cameraNetState.cameras = cameras;
+      document.dispatchEvent(new Event("orion:cameras-updated"));
       cameraNetState.renderSignature = "";
       updateCameraNet(viewer);
     });
@@ -990,6 +991,7 @@
 
     if (cached) {
       cameraNetState.cameras = cached.cameras;
+      document.dispatchEvent(new Event("orion:cameras-updated"));
       cameraNetState.providerCount = cached.providerCount || cached.cameras.length;
       cameraNetState.providerStatus = cached.cameras.length ? "active" : "empty";
       updateCameraNet(viewer);
@@ -1018,6 +1020,7 @@
         return;
       }
       cameraNetState.cameras = cameras;
+      document.dispatchEvent(new Event("orion:cameras-updated"));
       cameraNetState.renderSignature = "";
       updateCameraNet(viewer);
     });
@@ -1162,6 +1165,8 @@
       return;
     }
 
+    video.muted = true;
+    video.defaultMuted = true;
     var failureShown = false;
     var started = false;
     var networkRecoveries = 0;
@@ -1223,21 +1228,34 @@
       if (!started && video.readyState < 2) {
         showFailure("The provider live stream did not start in time.");
       }
-    }, 18000);
+    }, 30000);
     video.addEventListener("playing", markPlaying);
     video.addEventListener("loadeddata", markPlaying);
     video.addEventListener("canplay", markPlaying);
     video.addEventListener("waiting", markBuffering);
     video.addEventListener("stalled", markBuffering);
 
-    if (window.Hls && Hls.isSupported()) {
+    var librarySupported = !!(window.Hls && Hls.isSupported());
+    if (video.canPlayType("application/vnd.apple.mpegurl") &&
+        (!librarySupported || /Apple/i.test(navigator.vendor))) {
+      video.src = streamData.stream_url;
+      video.addEventListener("error", function () {
+        showFailure("The browser could not play the provider HLS stream.");
+      }, { once: true });
+      video.addEventListener("loadedmetadata", function () {
+        video.play().catch(function () {});
+      }, { once: true });
+      return;
+    }
+
+    if (librarySupported) {
       hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
         maxBufferLength: 45,
         maxMaxBufferLength: 90,
         backBufferLength: 30,
-        liveSyncDurationCount: 4,
+        liveSyncDurationCount: 2,
         liveMaxLatencyDurationCount: 8,
         manifestLoadingMaxRetry: 6,
         manifestLoadingRetryDelay: 700,
@@ -1293,16 +1311,7 @@
       return;
     }
 
-    if (video.canPlayType("application/vnd.apple.mpegurl")) {
-      video.src = streamData.stream_url;
-      video.addEventListener("error", function () {
-        showFailure("The browser could not play the provider HLS stream.");
-      }, { once: true });
-      video.addEventListener("loadedmetadata", function () {
-        video.play().catch(function () {});
-      }, { once: true });
-      return;
-    }
+
 
     showFailure("This browser does not support HLS live video.");
   }
@@ -1436,6 +1445,22 @@
       return;
     }
 
+    var localMediaProxy = "";
+    if (camera.stream_url && !isStaticHostMode()) {
+      try {
+        var streamEndpoint = new URL(camera.stream_url, location.href);
+        if (streamEndpoint.origin === location.origin && streamEndpoint.pathname === "/camera/hls") {
+          localMediaProxy = streamEndpoint.href;
+        }
+      } catch (error) {
+        // Invalid provider URLs fall through to the existing resolution error.
+      }
+    }
+    if (streamType === "hls" && localMediaProxy) {
+      playHls(camera, { stream_url: localMediaProxy }, playbackVersion);
+      return;
+    }
+
     var directStaticStream = camera.upstream_stream_url ||
       (/^https?:\/\//i.test(camera.stream_url || "") ? camera.stream_url : "");
     if (streamType === "mjpeg" && directStaticStream) {
@@ -1564,7 +1589,7 @@
       return [];
     }
 
-    return cameraNetState.cameras.slice(0, 300).map(function (camera) {
+    return cameraNetState.cameras.filter(function (camera) { return !camera._summary; }).slice(0, 300).map(function (camera) {
       return Object.assign({}, camera, {
         selected: cameraNetState.selectedCamera && cameraNetState.selectedCamera.id === camera.id
       });
@@ -1609,6 +1634,7 @@
     }
 
     cameraNetState.cameras = [];
+    document.dispatchEvent(new Event("orion:cameras-updated"));
     cameraNetState.clusters = [];
     cameraNetState.selectedCamera = null;
     cameraNetState.providerStatus = "standby";

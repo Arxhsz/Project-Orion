@@ -41,7 +41,7 @@ The current shell uses Godsview as a workflow and information-architecture refer
 - A global search and status bar with runtime-driven feed activity, loading, warning, and failure states.
 - Mutually exclusive layer, intelligence, and timeline surfaces so tools do not compete for map space.
 - Map-native zoom, home, live-location, layer, and share controls.
-- A floating temporal surface contained inside the map region.
+- A floating timeline and an on-map imagery comparison handle. Drag the handle or focus it and use the arrow keys to change the split.
 - Mobile bottom navigation that keeps only one workspace surface open at a time.
 - Continuously synchronized `#orion` view state for camera position, active layers, labels, imagery mode, and timeline position.
 - Keyboard access for search (`/`), layers (`L`), intelligence (`D`), timeline (`T`), and returning to the map (`Escape`).
@@ -102,7 +102,6 @@ powershell -ExecutionPolicy Bypass -File .\start-orion.ps1
 
 The bundled integrations require no user-supplied setup secrets. Optional local settings are:
 
-- `ORION_ALLOWED_ORIGINS` for production backend CORS.
 - `ORION_SYNTHETIC_INTEL=1` only when intentionally building demo fallback intel data.
 
 ## GitHub Pages
@@ -116,9 +115,10 @@ https://arxhsz.github.io/Project-Orion/
 The Pages workflow deploys on pushes to `main`:
 
 1. Check out the repository.
-2. Run `python build_pages_data.py`.
-3. Upload the static site and generated `pages-data/` artifact.
-4. Deploy to GitHub Pages.
+2. Run JavaScript syntax checks and the JavaScript and Python unit tests.
+3. Run `python build_pages_data.py`.
+4. Upload the static site and generated `pages-data/` artifact.
+5. Deploy to GitHub Pages.
 
 ## Supported and Unsupported
 
@@ -191,3 +191,11 @@ curl http://127.0.0.1:4174/live/weather/radar
 - If the app is opened from `file://`, launch it from localhost instead.
 - If an aircraft feed is unavailable, check the provider status and retry after the displayed backoff period.
 - If a provider is unavailable, check the telemetry panel provider status and [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md).
+
+### Map tools and local feeds
+
+The Explore workspace contains the 2D/3D switch, distance and approximate area measurement, PNG and measurement GeoJSON exports, layer presets, saved viewports, and scene bookmarks. Open **Split compare** to choose swipe, opacity, or the 3D lens. Timeline buttons show icons with hover labels and accessible names.
+
+CameraNet's **Browse cameras** directory filters loaded cameras by name, area, road, and provider. It can show saved cameras from the loaded area. Stream availability is controlled by the source provider.
+
+Local server mode keeps up to seven days of hazard and transit observations under `.orion_tile_cache/`. It refreshes aircraft on demand in the background and keeps weather model caches warm while those feeds are in use. Imagery caches have a combined 512 MiB and 40,000-file target. The Boston transit overlay uses the public MBTA vehicle feed. Saved watch areas can show in-app wildfire and volcano matches while the browser is open. See the [local API reference](docs/LOCAL_API.md) for endpoints, replay query limits, and freshness fields.

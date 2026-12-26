@@ -1,9 +1,12 @@
 import hashlib
 import json
 import math
+import mmap
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlencode
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
@@ -96,13 +99,25 @@ def decode_openinframap_power_tile(payload):
     return features
 
 
-def fetch_openinframap_global_power():
+def fetch_openinframap_global_power(archive_path=None):
     request = Request(OPENINFRAMAP_POWER_TILE, headers={
         "User-Agent": USER_AGENT,
         "Accept": "application/vnd.mapbox-vector-tile, application/x-protobuf",
     })
-    with urlopen(request, timeout=35) as response:
-        features = decode_openinframap_power_tile(response.read())
+    for timeout in (15, 25):
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                tile = response.read(8 * 1024 * 1024 + 1)
+            break
+        except (HTTPError, URLError, TimeoutError) as error:
+            if timeout == 25 or (isinstance(error, HTTPError) and error.code not in (408, 429, 500, 502, 503, 504)):
+                raise
+            time.sleep(1)
+    if len(tile) > 8 * 1024 * 1024:
+        raise ValueError("Global power tile exceeds size limit")
+    features = decode_openinframap_power_tile(tile)
+    if archive_path is not None and features:
+        write_power_archive(archive_path, tile)
 
     return {
         "source": "OpenInfraMap global power vector tiles",
@@ -118,9 +133,60 @@ def fetch_openinframap_global_power():
     }
 
 
+def write_power_archive(path, tile, generated=None):
+    from pmtiles.tile import Compression, TileType, zxy_to_tileid
+    from pmtiles.writer import write
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as storage:
+        candidate = Path(storage.name)
+    try:
+        with write(candidate) as archive:
+            archive.write_tile(zxy_to_tileid(0, 0, 0), tile)
+            archive.finalize({
+                "tile_type": TileType.MVT, "tile_compression": Compression.NONE,
+                "min_lat_e7": -850511287, "max_lat_e7": 850511287,
+            }, {
+                "name": "Orion global power backbone",
+                "attribution": "OpenInfraMap; OpenStreetMap contributors",
+                "generated": int(time.time()) if generated is None else generated,
+                "format": "pbf",
+            })
+        candidate.replace(path)
+    finally:
+        candidate.unlink(missing_ok=True)
+
+
+def read_power_archive(path):
+    from pmtiles.reader import Reader
+
+    with Path(path).open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mapping:
+        reader = Reader(lambda offset, length: mapping[offset:offset + length])
+        tile = reader.get(0, 0, 0)
+        if not tile:
+            raise ValueError("Power archive has no world tile")
+        return tile, reader.metadata()
+
+
 def load_bundled_global_power(root=None):
     root_path = Path(root) if root else Path(__file__).resolve().parent
     snapshot_path = root_path / "pages-data" / "live" / "intel" / "powerGrid.json"
+    archive_path = snapshot_path.with_suffix(".pmtiles")
+    if archive_path.is_file():
+        try:
+            tile, meta = read_power_archive(archive_path)
+            features = decode_openinframap_power_tile(tile)
+            if features:
+                return {
+                    "source": "OpenInfraMap global vector tiles",
+                    "provider": "OpenInfraMap / OpenStreetMap contributors",
+                    "attribution": meta.get("attribution"),
+                    "generated": meta.get("generated"), "count": len(features), "features": features,
+                    "mode": "global-backbone", "cached": True, "archive_format": "PMTiles",
+                }
+        except (OSError, ValueError, ImportError, RuntimeError):
+            pass
     with snapshot_path.open("r", encoding="utf-8") as handle:
         payload = json.load(handle)
     payload["cached"] = True

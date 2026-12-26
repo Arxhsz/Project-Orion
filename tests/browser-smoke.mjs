@@ -72,8 +72,8 @@ try {
   assert.equal(await page.locator('[data-layer-id="earthquakes"]').isVisible(), false);
   assert.equal(await page.locator('[data-layer-id="volcanoes"]').isVisible(), true);
   await page.getByRole('searchbox', { name: 'Filter intel layers' }).fill('');
-  await page.locator('.orion-dock-button[data-route="explore"]').click();
-  await page.locator('#homeButton').click({ force: true });
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Reset globe view' }).click();
   await page.waitForFunction(() => !viewer.camera._currentFlight);
   await page.evaluate(() => new Promise(resolve => {
     let renderedFrames = 0;

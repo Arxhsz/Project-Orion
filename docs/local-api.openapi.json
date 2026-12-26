@@ -1,0 +1,282 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Orion local feeds",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/api/v1/provider-status": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderStatus"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Observation store unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/feed-events": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Stream capacity reached"
+          }
+        }
+      }
+    },
+    "/api/v1/transit": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Transit"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Transit snapshot unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/hazard-history": {
+      "get": {
+        "parameters": [
+          {
+            "name": "feed",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "wildfires",
+                "volcanoes"
+              ],
+              "default": "wildfires"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 30,
+              "default": 10
+            }
+          },
+          {
+            "name": "bbox",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HazardHistory"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query"
+          },
+          "503": {
+            "description": "Observation store unavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ProviderStatus": {
+        "type": "object",
+        "required": [
+          "feeds"
+        ],
+        "properties": {
+          "feeds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "collected_at",
+                "age_seconds",
+                "status"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "collected_at": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "age_seconds": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "ready",
+                    "stale",
+                    "unavailable"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "HazardHistory": {
+        "type": "object",
+        "required": [
+          "feed",
+          "observations"
+        ],
+        "properties": {
+          "feed": {
+            "type": "string"
+          },
+          "observations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "collected_at",
+                "features"
+              ],
+              "properties": {
+                "collected_at": {
+                  "type": "integer"
+                },
+                "features": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "Transit": {
+        "type": "object",
+        "required": [
+          "source",
+          "mode",
+          "generated",
+          "collected_at",
+          "stale",
+          "count",
+          "features"
+        ],
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "generated": {
+            "type": "integer"
+          },
+          "collected_at": {
+            "type": "integer"
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "count": {
+            "type": "integer"
+          },
+          "features": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "lat",
+                "lon",
+                "time",
+                "route",
+                "source"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "lat": {
+                  "type": "number"
+                },
+                "lon": {
+                  "type": "number"
+                },
+                "time": {
+                  "type": "integer"
+                },
+                "route": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

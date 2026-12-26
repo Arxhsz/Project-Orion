@@ -1,11 +1,12 @@
 """Bounded, cached forecast frames shared by local Orion clients."""
-import json
 import math
 import threading
 import time
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+
+from orion_upstream import read_provider_json
 
 FIELDS = {
     'precipitation': ('precipitation', 'mm/h'), 'wind': ('wind_speed_10m', 'mph'),
@@ -16,7 +17,7 @@ FIELDS = {
     'clouds': ('cloud_cover', '%'), 'snow': ('snowfall', 'cm/h'), 'rain': ('rain', 'mm/h'),
 }
 POINTS = [(lat, lon) for lat in range(-80, 81, 20) for lon in range(-170, 171, 20)]
-_LOCK = threading.Lock()
+_MODEL_LOCKS = {model: threading.Lock() for model in ('best_match', 'gfs_seamless', 'icon_seamless')}
 _CACHE = {}
 
 
@@ -58,12 +59,13 @@ def normalize_forecast(records, mode, now=None):
 
 
 def forecast(mode, model="best_match"):
-    if model not in ("best_match", "gfs_seamless", "icon_seamless"):
+    if model not in _MODEL_LOCKS:
         raise ValueError("Unsupported model")
     if mode not in FIELDS:
         raise ValueError('Unsupported weather mode')
-    # A single lock coalesces concurrent requests; do not multiply global API calls per mode.
-    with _LOCK:
+    # Coalesce refreshes for the same model while letting other models refresh independently.
+    payload = None
+    with _MODEL_LOCKS[model]:
         entry = _CACHE.get(model)
         if entry is None or time.monotonic() - entry[0] > 1800:
             query = urlencode({
@@ -74,14 +76,11 @@ def forecast(mode, model="best_match"):
                 'wind_speed_unit': 'mph', 'timezone': 'UTC', 'timeformat': 'unixtime', 'models': model,
             })
             req = Request('https://api.open-meteo.com/v1/forecast?' + query, headers={'User-Agent': 'Project-Orion/1.2', 'Accept': 'application/json'})
-            with urlopen(req, timeout=25) as response:
-                raw = response.read(12 * 1024 * 1024 + 1)
-            if len(raw) > 12 * 1024 * 1024:
-                raise ValueError('Forecast response exceeds size limit')
-            records = json.loads(raw)
-            normalize_forecast(records, mode)
+            records = read_provider_json(req, timeout=25, max_bytes=12 * 1024 * 1024, open_url=urlopen)
+            payload = normalize_forecast(records, mode)
             entry = (time.monotonic(), records)
             _CACHE[model] = entry
+    if payload is None:
         payload = normalize_forecast(entry[1], mode)
-        payload['coverage'] += ' · ' + model.replace('_seamless', '').replace('_', ' ').upper()
-        return payload
+    payload['coverage'] += ' · ' + model.replace('_seamless', '').replace('_', ' ').upper()
+    return payload

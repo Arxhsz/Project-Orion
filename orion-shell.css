@@ -361,6 +361,7 @@ body.orion-gv-shell .orion-control-row select {
 }
 
 .orion-view-switcher button {
+  position: relative;
   height: 28px;
   display: inline-flex;
   align-items: center;
@@ -511,16 +512,6 @@ body.orion-gv-shell .timeline-hide-btn {
   right: 8px;
 }
 
-body.orion-gv-shell .weather-mode-legend,
-body.orion-gv-shell:has(#timelineHud.collapsed) .weather-mode-legend {
-  left: calc(var(--orion-sidebar-width) + 62px);
-  bottom: calc(var(--orion-timeline-height, 220px) + 26px);
-  max-width: 360px;
-  transform: none;
-  border-radius: 6px;
-  background: rgba(13, 14, 16, 0.94);
-}
-
 body.orion-gv-shell .camera-window,
 body.orion-gv-shell .intel-map-callout,
 body.orion-gv-shell .toast {
@@ -553,9 +544,23 @@ body.orion-gv-shell.hud-hidden .orion-mobile-nav {
   }
 
   .orion-view-switcher button {
-    width: 30px;
+    width: 34px;
     padding: 0;
     justify-content: center;
+  }
+
+  .orion-view-switcher .orion-count-badge {
+    position: absolute;
+    top: 1px;
+    right: 0;
+    min-width: 12px;
+    height: 12px;
+    padding: 0 2px;
+    font-size: 8px;
+  }
+
+  .orion-view-switcher button:has(.orion-count-badge:not([hidden])) .orion-icon {
+    transform: translateX(-2px);
   }
 }
 
@@ -770,14 +775,6 @@ body.orion-gv-shell.hud-hidden .orion-mobile-nav {
   body.orion-gv-shell .timeline-mode-row,
   body.orion-gv-shell .playback-row {
     flex-wrap: wrap;
-  }
-
-  body.orion-gv-shell .weather-mode-legend,
-  body.orion-gv-shell:has(#timelineHud.collapsed) .weather-mode-legend {
-    left: 50%;
-    bottom: calc(var(--orion-mobile-nav-height) + var(--orion-timeline-height, 52px) + 18px);
-    max-width: calc(100vw - 88px);
-    transform: translateX(-50%);
   }
 
   body.orion-gv-shell .camera-window {
@@ -1034,17 +1031,6 @@ body.orion-gv-shell .timeline-topline .feed-meta {
   white-space: nowrap;
 }
 
-body.orion-gv-shell .weather-mode-legend,
-body.orion-gv-shell:has(#timelineHud.collapsed) .weather-mode-legend {
-  left: calc(var(--orion-sidebar-width) + 62px);
-  bottom: 18px;
-  transform: none;
-}
-
-body.orion-gv-shell:has(#timelineHud:not(.collapsed)) .weather-mode-legend {
-  bottom: calc(var(--orion-timeline-height, 220px) + 24px);
-}
-
 .orion-data-status {
   min-width: 88px;
   height: 34px;
@@ -1087,6 +1073,10 @@ body.orion-gv-shell:has(#timelineHud:not(.collapsed)) .weather-mode-legend {
   font-size: 9px;
   font-weight: 800;
   line-height: 1;
+}
+
+.orion-count-badge[hidden] {
+  display: none;
 }
 
 .orion-dock-button .orion-count-badge {
@@ -1340,16 +1330,6 @@ body.orion-gv-shell.hud-hidden .orion-feed-popover {
     color: #ffffff;
   }
 
-  body.orion-gv-shell .weather-mode-legend,
-  body.orion-gv-shell:has(#timelineHud.collapsed) .weather-mode-legend {
-    left: 50%;
-    bottom: calc(var(--orion-mobile-nav-height) + 12px);
-    transform: translateX(-50%);
-  }
-
-  body.orion-gv-shell:has(#timelineHud:not(.collapsed)) .weather-mode-legend {
-    display: none;
-  }
 }
 
 /* ------------------------------------------------------------------
@@ -1562,16 +1542,6 @@ body.orion-gv-shell .speed-control {
   margin-left: auto;
 }
 
-body.orion-gv-shell .weather-mode-legend,
-body.orion-gv-shell:has(#timelineHud.collapsed) .weather-mode-legend {
-  left: calc(var(--orion-sidebar-width) + var(--orion-gap) + var(--orion-tool-size) + var(--orion-gap));
-  bottom: var(--orion-gap);
-}
-
-body.orion-gv-shell:has(#timelineHud:not(.collapsed)) .weather-mode-legend {
-  bottom: calc(var(--orion-timeline-height, 220px) + var(--orion-gap) * 2);
-}
-
 /* Cesium credit: anchor the credit strip to the right edge instead of
    letting it overflow off-screen. */
 body.orion-gv-shell .cesium-credit {
@@ -1738,14 +1708,6 @@ body.orion-gv-shell .cesium-credit .cesium-widget-credits {
     white-space: nowrap;
   }
 
-  body.orion-gv-shell .weather-mode-legend,
-  body.orion-gv-shell:has(#timelineHud.collapsed) .weather-mode-legend {
-    left: 50%;
-    bottom: calc(var(--orion-mobile-nav-height) + 48px);
-    max-width: calc(100vw - 96px);
-    transform: translateX(-50%);
-  }
-
   body.orion-gv-shell .cesium-credit {
     right: var(--orion-gap);
     bottom: calc(var(--orion-mobile-nav-height) + 4px);
@@ -1768,4 +1730,227 @@ body.orion-gv-shell .cesium-credit .cesium-widget-credits {
     height: 36px;
     flex-basis: 36px;
   }
+}
+
+/* Keep the comparison control on the visible map while the timeline is open. */
+.split-divider::before {
+  content: none;
+}
+
+.split-handle {
+  position: absolute;
+  top: 36dvh;
+  left: 50%;
+  transform: translateX(-50%);
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border: 1px solid #929292;
+  border-radius: 50%;
+  background: #161616;
+  color: #fff;
+  font-size: 22px;
+  line-height: 1;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+  cursor: ew-resize;
+}
+
+.split-handle:focus-visible,
+.hud-restore-button:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 3px;
+}
+
+.hud-restore-button:not([hidden]) {
+  position: fixed;
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+  z-index: 30;
+  min-height: 44px;
+  padding: 0 14px;
+  background: #161616;
+  color: #fff;
+  border: 1px solid #929292;
+  border-radius: 8px;
+}
+
+body.orion-gv-shell .transport-button {
+  align-items: center;
+  justify-content: center;
+  padding-inline: 8px;
+}
+
+@media (max-width: 760px) {
+  body.orion-gv-shell .timeline-mode {
+    min-height: 38px;
+  }
+
+  body.orion-gv-shell .transport-button,
+  body.orion-gv-shell .transport-button.primary {
+    min-width: 0;
+    min-height: 44px;
+  }
+
+  body.orion-gv-shell .speed-control select {
+    min-height: 38px;
+  }
+
+}
+
+@media (max-width: 380px) {
+  body.orion-gv-shell .timeline-mode-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+body.orion-gv-shell .timeline-mode-row,
+body.orion-gv-shell .transport-controls {
+  display: flex;
+  gap: 6px;
+}
+
+body.orion-gv-shell .timeline-mode,
+body.orion-gv-shell .transport-button,
+body.orion-gv-shell .transport-button.primary {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 40px;
+  width: 40px;
+  min-width: 0;
+  min-height: 40px;
+  padding: 0;
+}
+
+body.orion-gv-shell .timeline-mode::before,
+body.orion-gv-shell .transport-button::before {
+  display: none;
+}
+
+.timeline-hud button svg {
+  width: 18px;
+  height: 18px;
+}
+
+#playPause [data-glyph] {
+  display: none;
+}
+
+#playPause[data-playback="play"] [data-glyph="play"],
+#playPause[data-playback="pause"] [data-glyph="pause"],
+#playPause[data-playback="cancel"] [data-glyph="cancel"] {
+  display: inline;
+}
+
+@media (max-width: 760px) {
+  body.orion-gv-shell .timeline-mode,
+  body.orion-gv-shell .transport-button,
+  body.orion-gv-shell .transport-button.primary {
+    flex-basis: 44px;
+    width: 44px;
+    min-height: 44px;
+  }
+}
+
+.orion-camera-browser:not([hidden]) {
+  display: grid;
+  gap: 8px;
+  margin-block: 8px;
+}
+.orion-camera-browser h3,
+.orion-camera-browser p,
+.orion-camera-browser ul {
+  margin: 0;
+}
+.orion-camera-browser input[type="search"] {
+  display: block;
+  width: 100%;
+  padding: 8px;
+  color: inherit;
+  background: #101113;
+  border: 1px solid #434549;
+  border-radius: 6px;
+}
+.orion-camera-browser ul {
+  display: grid;
+  gap: 4px;
+  padding: 0;
+  max-height: 240px;
+  overflow: auto;
+  list-style: none;
+}
+.orion-camera-browser li button {
+  width: 100%;
+  display: grid;
+  gap: 3px;
+  padding: 8px;
+  color: inherit;
+  text-align: left;
+  background: #191a1c;
+  border: 1px solid #383a3d;
+  border-radius: 6px;
+}
+.orion-camera-browser small {
+  color: #b3b7bd;
+}
+
+.orion-saved-views input,
+.orion-saved-views select,
+#comparePresentation {
+  max-width: 100%;
+  min-height: 34px;
+  padding: 4px 8px;
+  color: inherit;
+  background: #111214;
+  border: 1px solid #434549;
+  border-radius: 6px;
+}
+
+.orion-saved-views ul {
+  display: grid;
+  gap: 4px;
+  padding: 0;
+  list-style: none;
+}
+
+.orion-saved-views li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.orion-backend-health {
+  margin: 8px 10px;
+  font-size: 11px;
+}
+
+#homeButton[hidden] {
+  display: none;
+}
+
+.orion-comparison-lens {
+  position: fixed;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  --lens-x: 50%;
+  --lens-y: 48%;
+  --lens-radius: 105px;
+  clip-path: circle(var(--lens-radius) at var(--lens-x) var(--lens-y));
+}
+
+.orion-comparison-lens::after {
+  position: absolute;
+  content: "";
+  left: var(--lens-x);
+  top: var(--lens-y);
+  transform: translate(-50%, -50%);
+  width: calc(2 * var(--lens-radius));
+  height: calc(2 * var(--lens-radius));
+  border: 2px solid #e1f5f7;
+  border-radius: 50%;
+  box-sizing: border-box;
 }

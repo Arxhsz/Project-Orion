@@ -5,7 +5,7 @@ const page=await browser.newPage({viewport:{width:1440,height:1000}});const erro
 await page.route('**/__orion_dev/version',r=>r.fulfill({status:404}));
 await page.addInitScript(()=>{localStorage.setItem('orion_onboarding_complete','true');localStorage.setItem('orion_changelog_dismissed','1.1.2-map-reliability');localStorage.setItem('orion:shellVersion','4');});
 try{
- await page.goto('http://127.0.0.1:4174/');await page.waitForFunction(()=>window.CameraNet&&window.viewer);await page.waitForFunction(()=>!document.getElementById('orionLoadingScreen'));
+ await page.goto(process.env.ORION_TEST_URL || 'http://127.0.0.1:4174/');await page.waitForFunction(()=>window.CameraNet&&window.viewer);await page.waitForFunction(()=>!document.getElementById('orionLoadingScreen'));
  const result=await page.evaluate(async()=>{const r=await fetch('/live/cameras?provider=publicwebcam');const d=await r.json();const cameras=d.cameras||d.items||[];CameraNet.state.cameras=cameras;const c=cameras.find(c=>c.stream_type==='embed');if(c)CameraNet.selectCameraById(viewer,c.id);return {count:cameras.length,id:c?.id};});
  assert.equal(result.count,4,JSON.stringify(result));
  await page.waitForFunction(()=>document.querySelector('#cameraFrame iframe')?.src.startsWith('https://g1.ipcamlive.com/'),null,{timeout:30000});

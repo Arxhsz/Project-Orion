@@ -1,5 +1,8 @@
+import gzip
+from collections import OrderedDict
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from hazard_provider import hazards
+from orion_upstream import read_provider_json
 from weather_provider import forecast as weather_forecast, FIELDS as FORECAST_FIELDS
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -18,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import re
 import struct
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -146,20 +150,107 @@ UPSTREAM_FETCH_ERRORS = (
 )
 UPSTREAM_PAYLOAD_ERRORS = UPSTREAM_FETCH_ERRORS + (json.JSONDecodeError,)
 WEATHER_FIELD_ERRORS = UPSTREAM_PAYLOAD_ERRORS + (ValueError,)
-AIRCRAFT_CACHE = {"timestamp": 0, "payload": None}
-FEED_CACHE = {}
+class BoundedCache:
+    def __init__(self, entries, ttl):
+        self.entries = entries
+        self.ttl = ttl
+        self.lock = threading.Lock()
+        self.values = OrderedDict()
+
+    def get(self, key):
+        with self.lock:
+            entry = self.values.pop(key, None)
+            if entry is None or time.monotonic() > entry[0]:
+                return None
+            self.values[key] = entry
+            return entry[1]
+
+    def clear(self):
+        with self.lock:
+            self.values.clear()
+
+    def __setitem__(self, key, payload):
+        with self.lock:
+            self.values.pop(key, None)
+            self.values[key] = (time.monotonic() + self.ttl, payload)
+            while len(self.values) > self.entries:
+                self.values.popitem(last=False)
+
+
+FEED_CACHE = BoundedCache(256, 7 * 86400)
 CAMERA_CACHE = {"timestamp": 0, "payload": None, "providers": []}
-CAMERA_RESPONSE_CACHE = {}
+CAMERA_RESPONSE_CACHE = BoundedCache(100, 300)
+CAMERA_CATALOG_SLOTS = threading.BoundedSemaphore(2)
 CAMERA_BY_ID = {}
 FL511_VERIFICATION_CACHE = {"timestamp": 0, "token": ""}
 TILE_CACHE_ROOT = ROOT / ".orion_tile_cache"
-GIBS_NEGATIVE_CACHE = {}
+GIBS_NEGATIVE_CACHE = BoundedCache(4096, 600)
 GIBS_NEGATIVE_CACHE_SEC = 600
 GIBS_DATED_PATH_RE = re.compile(r"/default/(\d{4}-\d{2}-\d{2})/")
 GIBS_TRUECOLOR_FALLBACK_LAYER = (
     ("VIIRS_NOAA20_CorrectedReflectance_TrueColor", "MODIS_Terra_CorrectedReflectance_TrueColor"),
     ("VIIRS_SNPP_CorrectedReflectance_TrueColor", "MODIS_Terra_CorrectedReflectance_TrueColor"),
 )
+
+
+PUBLIC_STATIC_DIRECTORIES = {"assets", "loading_images", "pages-data"}
+MAX_IMAGERY_TILE_BYTES = 4 * 1024 * 1024
+
+
+def read_imagery_tile(response):
+    payload = response.read(MAX_IMAGERY_TILE_BYTES + 1)
+    if len(payload) > MAX_IMAGERY_TILE_BYTES:
+        raise OSError("Imagery tile exceeds size limit")
+    return payload
+
+
+def cache_imagery_tile(path, payload):
+    """Publish complete cache files so concurrent readers never see partial tiles."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(payload)
+            handle.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def prune_imagery_cache(root, max_bytes=512 * 1024 * 1024, max_files=40000):
+    entries = []
+    for provider in ("gibs", "osm", "esri"):
+        directory = root / provider
+        if directory.is_symlink():
+            continue
+        for folder, _, names in os.walk(directory, followlinks=False):
+            for name in names:
+                path = Path(folder) / name
+                if path.suffix.lower() not in {".png", ".jpg", ".jpeg"} or path.is_symlink():
+                    continue
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                entries.append((stat.st_mtime_ns, stat.st_size, path))
+    total = sum(size for _, size, _ in entries)
+    count = len(entries)
+    for _, size, path in sorted(entries):
+        if total <= max_bytes and count <= max_files:
+            break
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            continue
+        total -= size
+        count -= 1
+
+
+def maintain_imagery_cache(stop):
+    while not stop.is_set():
+        prune_imagery_cache(TILE_CACHE_ROOT)
+        if stop.wait(3600):
+            return
 
 
 def png_chunk(kind, payload):
@@ -2046,16 +2137,253 @@ def wildfire_fallback_payload(error=None, mode="unavailable"):
             "error": error, "features": []}
 
 
-class OrionHandler(SimpleHTTPRequestHandler):
+class AircraftSource:
+    def fetch(self):
+        try:
+            return self.fetch_adsb_point_payload()
+        except WEATHER_FIELD_ERRORS:
+            request = Request(OPENSKY_STATES_URL, headers={"User-Agent": "Project-Orion/1.0"})
+            upstream = read_provider_json(request, timeout=5, max_bytes=8 * 1024 * 1024, open_url=urlopen)
+            states = self.normalize_aircraft_states(upstream.get("states") or [])
+            if not states:
+                raise ValueError("OpenSky returned no aircraft")
+            return {"source": "OpenSky Network", "time": upstream.get("time"), "states": states}
+
+
+    def fetch_adsb_point_payload(self):
+        seen = set()
+        states = []
+        provider_used = None
+        generated = int(time.time())
+        last_error = None
+        deadline = time.monotonic() + 12
+
+        for provider_url in ADSB_POINT_PROVIDERS:
+            provider_states = []
+            provider_name = "adsb.lol" if "adsb.lol" in provider_url else "airplanes.live"
+
+            for area_name, lat, lon, radius in ADSB_SAMPLE_POINTS:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    url = provider_url.format(lat=lat, lon=lon, radius=radius)
+                    request = Request(url, headers={
+                        "User-Agent": "Project-Orion/1.0 (local aircraft visualization)",
+                        "Accept": "application/json",
+                    })
+                    upstream = read_provider_json(request, timeout=min(4, remaining),
+                                                  max_bytes=4 * 1024 * 1024, open_url=urlopen)
+                except WEATHER_FIELD_ERRORS as error:
+                    last_error = error
+                    continue
+
+                for aircraft in upstream.get("ac") or []:
+                    normalized = self.normalize_adsb_aircraft(aircraft, generated, provider_name, area_name)
+                    if not normalized:
+                        continue
+                    key = normalized.get("icao24") or f"{normalized.get('lat')},{normalized.get('lon')},{normalized.get('callsign')}"
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    provider_states.append(normalized)
+
+                if len(provider_states) >= 1800:
+                    break
+
+            if provider_states:
+                provider_used = provider_name
+                states = provider_states[:8000]
+                break
+
+        if not states:
+            if last_error is not None:
+                raise last_error
+            raise URLError("No public ADS-B point data returned")
+
+        return {
+            "source": f"{provider_used} public ADS-B point feeds",
+            "mode": "public",
+            "time": generated,
+            "count": len(states),
+            "states": states,
+        }
+
+    def normalize_adsb_aircraft(self, aircraft, generated, provider, area_name):
+        lon = aircraft.get("lon")
+        lat = aircraft.get("lat")
+
+        try:
+            lon = float(lon)
+            lat = float(lat)
+        except (TypeError, ValueError):
+            return None
+
+        if not (-180 <= lon <= 180 and -90 <= lat <= 90):
+            return None
+
+        raw_alt = aircraft.get("alt_geom")
+        if raw_alt is None:
+            raw_alt = aircraft.get("alt_baro")
+
+        on_ground = str(raw_alt).lower() == "ground"
+        try:
+            altitude_m = 0 if on_ground else max(0.0, float(raw_alt) * 0.3048)
+        except (TypeError, ValueError):
+            altitude_m = 0
+
+        try:
+            velocity = float(aircraft.get("gs") or 0) * 0.514444
+        except (TypeError, ValueError):
+            velocity = 0
+
+        try:
+            heading = float(aircraft.get("track") or aircraft.get("true_heading") or aircraft.get("mag_heading") or 0)
+        except (TypeError, ValueError):
+            heading = 0
+
+        hex_id = str(aircraft.get("hex") or "").strip()
+        callsign = str(aircraft.get("flight") or aircraft.get("r") or hex_id or "ADSB").strip()
+
+        return {
+            "icao24": hex_id,
+            "callsign": callsign,
+            "country": aircraft.get("dbFlags") or provider,
+            "timestamp": generated,
+            "lon": lon,
+            "lat": lat,
+            "altitude": altitude_m,
+            "onGround": on_ground,
+            "velocity": velocity,
+            "heading": heading,
+            "verticalRate": aircraft.get("baro_rate"),
+            "category": aircraft.get("category") or aircraft.get("t") or "aircraft",
+            "registration": aircraft.get("r"),
+            "aircraftType": aircraft.get("t"),
+            "provider": provider,
+            "coverageArea": area_name,
+        }
+
+    def normalize_aircraft_states(self, states):
+        normalized = []
+
+        for state in states:
+            if len(state) < 11:
+                continue
+
+            lon = state[5]
+            lat = state[6]
+
+            if lon is None or lat is None:
+                continue
+
+            normalized.append(
+                {
+                    "icao24": state[0],
+                    "callsign": (state[1] or state[0] or "AIRCRAFT").strip(),
+                    "country": state[2],
+                    "timestamp": state[3] or state[4],
+                    "lon": lon,
+                    "lat": lat,
+                    "altitude": state[13] if len(state) > 13 and state[13] is not None else state[7],
+                    "onGround": state[8],
+                    "velocity": state[9],
+                    "heading": state[10],
+                    "verticalRate": state[11] if len(state) > 11 else None,
+                    "category": state[17] if len(state) > 17 else None,
+                }
+            )
+
+            if len(normalized) >= 8000:
+                break
+
+        return normalized
+
+class OrionHandler(SimpleHTTPRequestHandler, AircraftSource):
     def translate_path(self, path):
         requested = super().translate_path(path)
         relative = os.path.relpath(requested, os.getcwd())
         return str(ROOT / relative)
 
-    def do_GET(self):
-        path_parts = Path(unquote(urlparse(self.path).path)).parts
-        if any(part.startswith('.') and part not in ('.', '..') for part in path_parts):
+    def send_head(self):
+        path = Path(self.translate_path(self.path)).resolve()
+        if path != ROOT:
+            try:
+                relative = path.relative_to(ROOT)
+            except ValueError:
+                self.send_error(404)
+                return None
+            public = (
+                len(relative.parts) == 1 and (relative.name == "index.html" or relative.suffix in {".js", ".css"})
+                or relative.parts[0] in PUBLIC_STATIC_DIRECTORIES
+                or relative == Path("camera-providers/discovery.json")
+            )
+            if not public or any(part.startswith(".") for part in relative.parts) or not path.is_file():
+                self.send_error(404)
+                return None
+        return super().send_head()
+
+    def send_power_archive(self):
+        archive = ROOT / "pages-data" / "live" / "intel" / "powerGrid.pmtiles"
+        try:
+            handle = archive.open("rb")
+        except FileNotFoundError:
             self.send_error(404)
+            return
+        with handle:
+            size = os.fstat(handle.fileno()).st_size
+            requested = self.headers.get("Range")
+            start, stop = 0, size - 1
+            if requested:
+                match = re.fullmatch(r"bytes=(\d{0,20})-(\d{0,20})", requested.strip())
+                if match and any(match.groups()):
+                    first, last = match.groups()
+                    if first:
+                        start = int(first)
+                        stop = min(stop, int(last)) if last else stop
+                    else:
+                        start = max(0, size - int(last)) if int(last) else size
+                if not match or not any(match.groups()) or start > stop:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+            self.send_response(206 if requested else 200)
+            self.send_header("Content-Type", "application/vnd.pmtiles")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(stop - start + 1))
+            self.send_header("Cache-Control", "public, max-age=300")
+            if requested:
+                self.send_header("Content-Range", f"bytes {start}-{stop}/{size}")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            handle.seek(start)
+            remaining = stop - start + 1
+            try:
+                while remaining:
+                    chunk = handle.read(min(remaining, 64 * 1024))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except CLIENT_DISCONNECT_ERRORS:
+                return
+
+    def do_HEAD(self):
+        if urlparse(self.path).path == "/pages-data/live/intel/powerGrid.pmtiles":
+            self.send_power_archive()
+            return
+        super().do_HEAD()
+
+    def do_GET(self):
+        path_parts = unquote(urlparse(self.path).path).split("/")
+        if any(part.startswith(".") for part in path_parts):
+            self.send_error(404)
+            return
+        if urlparse(self.path).path == "/pages-data/live/intel/powerGrid.pmtiles":
+            self.send_power_archive()
             return
         if urlparse(self.path).path == "/__orion_dev/version":
             if os.environ.get("ORION_DEV_RELOAD") != "1":
@@ -2149,6 +2477,9 @@ class OrionHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": "Unsupported weather mode"}, status=400, cache_seconds=0)
                 return
             try:
+                worker = getattr(self.server, "forecast_workers", {}).get(model)
+                if worker:
+                    worker.read()
                 self.send_json(weather_forecast(mode, model), cache_seconds=300)
             except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException) as error:
                 self.send_json({"error": "Forecast provider unavailable", "provider": "Open-Meteo", "mode": "unavailable", "frames": []}, status=503, cache_seconds=30)
@@ -2158,13 +2489,19 @@ class OrionHandler(SimpleHTTPRequestHandler):
             self.proxy_weather_fields()
             return
 
+        if urlparse(self.path).path in {"/api/v1/provider-status", "/api/v1/hazard-history", "/api/v1/transit", "/api/v1/feed-events"}:
+            self.serve_feed_store()
+            return
+
         if urlparse(self.path).path == "/live/hazards":
             category = (parse_qs(urlparse(self.path).query).get("type") or ["volcanoes"])[0]
             if category not in ("volcanoes", "wildfires"):
                 self.send_json({"error": "Unsupported hazard type"}, status=400, cache_seconds=0)
                 return
             try:
-                self.send_json(hazards(category), cache_seconds=120)
+                store = getattr(self.server, "feed_store", None)
+                cached = store.latest(category) if store else None
+                self.send_json(cached if cached is not None else hazards(category), cache_seconds=120)
             except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
                 self.send_json({"error": "Event provider unavailable", "features": [], "mode": "unavailable"}, status=503, cache_seconds=30)
             return
@@ -2179,8 +2516,78 @@ class OrionHandler(SimpleHTTPRequestHandler):
 
         super().do_GET()
 
+    def serve_feed_store(self):
+        from orion_feed_store import CATEGORIES, RETENTION_SECONDS
+        store = getattr(self.server, "feed_store", None)
+        if store is None:
+            self.send_json({"error": "Observation store unavailable"}, status=503, cache_seconds=0)
+            return
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/v1/provider-status":
+            self.send_json(store.status(), cache_seconds=10)
+            return
+
+        params = parse_qs(parsed.query)
+        if parsed.path == "/api/v1/feed-events":
+            self.stream_feed_events(store)
+            return
+        if parsed.path == "/api/v1/transit":
+            payload = store.latest("transit")
+            if payload is None:
+                self.send_json({"error": "Transit data is not available yet"}, status=503, cache_seconds=5)
+                return
+            self.send_json(payload, cache_seconds=20)
+            return
+        now = int(time.time())
+        category = (params.get("feed") or ["wildfires"])[0]
+        try:
+            start = int((params.get("start") or [now - 86400])[0])
+            end = int((params.get("end") or [now])[0])
+            limit = int((params.get("limit") or [10])[0])
+            if category not in CATEGORIES or not 0 <= start <= end <= now or end - start > RETENTION_SECONDS or not 1 <= limit <= 30:
+                raise ValueError("Out of range")
+        except ValueError:
+            self.send_json({"error": "Invalid feed, time range, or limit"}, status=400, cache_seconds=0)
+            return
+        bbox = None
+        if "bbox" in params:
+            bbox = parse_bbox_value(params["bbox"][0])
+            if bbox is None:
+                self.send_json({"error": "Invalid bounding box"}, status=400, cache_seconds=0)
+                return
+        result = store.history(category, start, end, limit)
+        if bbox:
+            for observation in result["observations"]:
+                observation["features"] = [feature for feature in observation["features"] if point_in_bbox(feature, bbox)]
+        self.send_json(result, cache_seconds=10)
+
+    def stream_feed_events(self, store):
+        if not self.server.feed_event_slots.acquire(blocking=False):
+            self.send_json({"error": "Feed event capacity reached"}, status=503, cache_seconds=5)
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            end = time.monotonic() + 20
+            last = None
+            while time.monotonic() < end and not store.stop.is_set():
+                data = store.status()
+                version = [(feed["collected_at"], feed["status"]) for feed in data["feeds"]]
+                if version != last:
+                    self.wfile.write(("event: feeds\ndata: " + json.dumps(data, separators=(",", ":")) + "\n\n").encode("utf-8"))
+                    self.wfile.flush()
+                    last = version
+                if store.stop.wait(3):
+                    break
+        except CLIENT_DISCONNECT_ERRORS:
+            pass
+        finally:
+            self.server.feed_event_slots.release()
+
     def do_POST(self):
-        if self.path.startswith("/live/cameras/refresh"):
+        if urlparse(self.path).path == "/live/cameras/refresh":
             self.refresh_camera_cache()
             return
 
@@ -2229,8 +2636,12 @@ class OrionHandler(SimpleHTTPRequestHandler):
 
     def fetch_gibs_tile(self, target_path):
         cache_path = TILE_CACHE_ROOT / "gibs" / target_path.strip("/").replace("..", "")
-        if cache_path.exists():
-            payload = cache_path.read_bytes()
+        try:
+            cached = cache_path.read_bytes()
+        except FileNotFoundError:
+            cached = None
+        if cached is not None:
+            payload = cached
             if is_blank_gibs_tile(target_path, payload):
                 try:
                     cache_path.unlink()
@@ -2242,12 +2653,11 @@ class OrionHandler(SimpleHTTPRequestHandler):
         target_url = GIBS_ORIGIN + quote(target_path, safe="/:?=&._-")
         request = Request(target_url, headers={"User-Agent": "Project-Orion/1.0"})
         with urlopen(request, timeout=18) as response:
-            payload = response.read()
+            payload = read_imagery_tile(response)
             if len(payload) < 900 or is_blank_gibs_tile(target_path, payload):
                 raise HTTPError(target_url, 404, "Tile too small", response.headers, None)
             try:
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
-                cache_path.write_bytes(payload)
+                cache_imagery_tile(cache_path, payload)
             except Exception:
                 pass
             return prepare_gibs_tile_for_client(target_path, payload, cache_path.suffix.lower())
@@ -2270,8 +2680,12 @@ class OrionHandler(SimpleHTTPRequestHandler):
 
         for candidate_path in self.gibs_path_candidates(target_path):
             cache_path = TILE_CACHE_ROOT / "gibs" / candidate_path.strip("/").replace("..", "")
-            if cache_path.exists():
-                payload = cache_path.read_bytes()
+            try:
+                cached = cache_path.read_bytes()
+            except FileNotFoundError:
+                cached = None
+            if cached is not None:
+                payload = cached
                 if is_blank_gibs_tile(candidate_path, payload):
                     try:
                         cache_path.unlink()
@@ -2315,22 +2729,25 @@ class OrionHandler(SimpleHTTPRequestHandler):
         self.write_payload(TRANSPARENT_PNG)
 
     def proxy_osm(self):
-        tile_path = self.path[len("/osm"):]
-
-        if "?" in tile_path:
-            tile_path = tile_path.split("?")[0]
-
-        parts = tile_path.strip("/").split("/")
-        try:
-            x_val = int(parts[1]) if len(parts) >= 3 else 0
-            subdomain = ["a", "b", "c"][x_val % 3]
-        except (ValueError, IndexError):
-            subdomain = "a"
+        tile_path = urlparse(self.path).path[len("/osm"):]
+        tile = re.fullmatch(r"/(\d{1,2})/(\d{1,10})/(\d{1,10})\.png", tile_path)
+        if tile is None:
+            self.send_error(404)
+            return
+        zoom, x, y = map(int, tile.groups())
+        if zoom > 22 or not (0 <= x < 2**zoom and 0 <= y < 2**zoom):
+            self.send_error(404)
+            return
+        subdomain = "abc"[x % 3]
 
         target_url = f"https://{subdomain}.tile.openstreetmap.org{tile_path}"
         cache_path = TILE_CACHE_ROOT / "osm" / tile_path.strip("/")
-        if cache_path.exists():
-            payload = cache_path.read_bytes()
+        try:
+            cached = cache_path.read_bytes()
+        except FileNotFoundError:
+            cached = None
+        if cached is not None:
+            payload = cached
             self.send_response(200)
             self.send_header("Content-Type", "image/png")
             self.send_header("Cache-Control", "public, max-age=604800")
@@ -2346,11 +2763,10 @@ class OrionHandler(SimpleHTTPRequestHandler):
 
         try:
             with urlopen(request, timeout=5) as response:
-                payload = response.read()
+                payload = read_imagery_tile(response)
                 content_type = response.headers.get("Content-Type", "image/png")
                 try:
-                    cache_path.parent.mkdir(parents=True, exist_ok=True)
-                    cache_path.write_bytes(payload)
+                    cache_imagery_tile(cache_path, payload)
                 except Exception:
                     pass
                 self.send_response(200)
@@ -2368,14 +2784,19 @@ class OrionHandler(SimpleHTTPRequestHandler):
             self.write_payload(TRANSPARENT_PNG)
 
     def proxy_esri(self):
-        target_path = self.path[len("/esri"):]
-        if "?" in target_path:
-            target_path = target_path.split("?")[0]
+        target_path = urlparse(self.path).path[len("/esri"):]
+        if not re.fullmatch(r"/tile/\d{1,2}/\d{1,10}/\d{1,10}", target_path):
+            self.send_error(404)
+            return
 
         target_url = ESRI_IMAGERY_ORIGIN + quote(target_path, safe="/:?=&._-")
         cache_path = TILE_CACHE_ROOT / "esri" / (target_path.strip("/").replace("/", "_") + ".jpg")
-        if cache_path.exists():
-            payload = cache_path.read_bytes()
+        try:
+            cached = cache_path.read_bytes()
+        except FileNotFoundError:
+            cached = None
+        if cached is not None:
+            payload = cached
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Cache-Control", "public, max-age=604800")
@@ -2391,11 +2812,10 @@ class OrionHandler(SimpleHTTPRequestHandler):
 
         try:
             with urlopen(request, timeout=12) as response:
-                payload = response.read()
+                payload = read_imagery_tile(response)
                 content_type = response.headers.get("Content-Type", "image/jpeg")
                 try:
-                    cache_path.parent.mkdir(parents=True, exist_ok=True)
-                    cache_path.write_bytes(payload)
+                    cache_imagery_tile(cache_path, payload)
                 except Exception as cache_error:
                     print(f"Warning: Failed to cache ESRI tile {target_path}: {cache_error}", file=sys.stderr, flush=True)
                 self.send_response(200)
@@ -2595,62 +3015,15 @@ class OrionHandler(SimpleHTTPRequestHandler):
             pass
 
     def proxy_aircraft(self):
-        now = time.time()
-
-        if AIRCRAFT_CACHE["payload"] and now - AIRCRAFT_CACHE["timestamp"] < 45:
-            self.send_json(AIRCRAFT_CACHE["payload"])
+        worker = getattr(self.server, "aircraft_worker", None)
+        payload = worker.read(timeout=5) if worker else None
+        if payload is None:
+            failed = worker.failed() if worker else True
+            self.send_json({"source": "OpenSky Network / ADS-B public point feeds",
+                            "mode": "unavailable" if failed else "loading",
+                            "error": "Aircraft observations unavailable" if failed else None,
+                            "time": None, "states": []}, cache_seconds=5)
             return
-
-        adsb_error = None
-        try:
-            payload = self.fetch_adsb_point_payload()
-            AIRCRAFT_CACHE["timestamp"] = now
-            AIRCRAFT_CACHE["payload"] = payload
-            self.send_json(payload)
-            return
-        except UPSTREAM_PAYLOAD_ERRORS as error:
-            adsb_error = type(error).__name__
-
-        try:
-            request = Request(OPENSKY_STATES_URL, headers={"User-Agent": "Project-Orion/1.0"})
-
-            with urlopen(request, timeout=5) as response:
-                raw = response.read()
-
-            upstream = json.loads(raw.decode("utf-8"))
-            payload = {
-                "source": "OpenSky Network",
-                "time": upstream.get("time"),
-                "states": self.normalize_aircraft_states(upstream.get("states") or []),
-            }
-            if payload["states"]:
-                AIRCRAFT_CACHE["timestamp"] = now
-                AIRCRAFT_CACHE["payload"] = payload
-                self.send_json(payload)
-                return
-        except UPSTREAM_PAYLOAD_ERRORS as error:
-            opensky_error = type(error).__name__
-        else:
-            opensky_error = "EmptyOpenSkyStateVector"
-
-        if AIRCRAFT_CACHE["payload"] and now - AIRCRAFT_CACHE["timestamp"] < 15 * 60:
-            payload = dict(AIRCRAFT_CACHE["payload"])
-            payload["cached"] = True
-            payload["stale"] = True
-            payload["mode"] = "degraded"
-            payload["provider_health"] = "degraded"
-            payload["error"] = opensky_error
-            payload["adsb_error"] = adsb_error
-            self.send_json(payload, cache_seconds=15)
-            return
-
-        payload = {
-            "source": "OpenSky Network / ADS-B public point feeds",
-            "error": opensky_error,
-            "adsb_error": adsb_error,
-            "time": None,
-            "states": [],
-        }
         self.send_json(payload, cache_seconds=10)
 
     def proxy_satellites(self):
@@ -3147,14 +3520,14 @@ class OrionHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
         bbox_str = (params.get("bbox") or [""])[0]
+        bounds = parse_bbox_value(bbox_str)
         bbox = None
         if bbox_str:
-            try:
-                parts = [float(p) for p in bbox_str.split(",")]
-                if len(parts) == 4:
-                    bbox = tuple(parts)
-            except ValueError:
-                pass
+            if bounds is None or not (-180 <= bounds["west"] < bounds["east"] <= 180 and -90 <= bounds["south"] < bounds["north"] <= 90):
+                self.send_json({"error": "Invalid camera viewport", "cameras": []}, status=400, cache_seconds=0)
+                return
+            bbox = tuple(bounds[key] for key in ("west", "south", "east", "north"))
+            bbox_str = ",".join(f"{value:.5f}" for value in bbox)
 
         requested_provider = (params.get("provider") or ["all"])[0]
         provider_filter = None if requested_provider == "all" else requested_provider
@@ -3167,6 +3540,9 @@ class OrionHandler(SimpleHTTPRequestHandler):
             self.send_json(cached["payload"], cache_seconds=120)
             return
 
+        if not CAMERA_CATALOG_SLOTS.acquire(blocking=False):
+            self.send_json({"error": "Camera catalog is busy", "cameras": []}, status=503, cache_seconds=5)
+            return
         try:
             cameras, providers_used = get_all_cameras(bbox, provider_filter, state_filter)
             
@@ -3194,9 +3570,6 @@ class OrionHandler(SimpleHTTPRequestHandler):
             }
             
             CAMERA_RESPONSE_CACHE[cache_key] = {"timestamp": time.time(), "payload": payload}
-            if len(CAMERA_RESPONSE_CACHE) > 100:
-                oldest_key = min(CAMERA_RESPONSE_CACHE, key=lambda key: CAMERA_RESPONSE_CACHE[key]["timestamp"])
-                CAMERA_RESPONSE_CACHE.pop(oldest_key, None)
             
             self.send_json(payload, cache_seconds=180)
         except Exception as e:
@@ -3208,6 +3581,8 @@ class OrionHandler(SimpleHTTPRequestHandler):
                 "count": 0,
                 "lightweight": True,
             }, cache_seconds=10)
+        finally:
+            CAMERA_CATALOG_SLOTS.release()
 
     def proxy_cameras(self):
         if not CAMERANET_AVAILABLE:
@@ -3225,14 +3600,14 @@ class OrionHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
         bbox_str = (params.get("bbox") or [""])[0]
+        bounds = parse_bbox_value(bbox_str)
         bbox = None
         if bbox_str:
-            try:
-                parts = [float(p) for p in bbox_str.split(",")]
-                if len(parts) == 4:
-                    bbox = tuple(parts)
-            except ValueError:
-                pass
+            if bounds is None or not (-180 <= bounds["west"] < bounds["east"] <= 180 and -90 <= bounds["south"] < bounds["north"] <= 90):
+                self.send_json({"error": "Invalid camera viewport", "cameras": []}, status=400, cache_seconds=0)
+                return
+            bbox = tuple(bounds[key] for key in ("west", "south", "east", "north"))
+            bbox_str = ",".join(f"{value:.5f}" for value in bbox)
 
         requested_provider = (params.get("provider") or ["all"])[0]
         provider_filter = None if requested_provider == "all" else requested_provider
@@ -3258,6 +3633,9 @@ class OrionHandler(SimpleHTTPRequestHandler):
             self.send_json(cached["payload"], cache_seconds=45)
             return
 
+        if not CAMERA_CATALOG_SLOTS.acquire(blocking=False):
+            self.send_json({"error": "Camera catalog is busy", "cameras": []}, status=503, cache_seconds=5)
+            return
         try:
             cameras, providers_used = get_all_cameras(bbox, provider_filter, state_filter)
             total_matches = len(cameras)
@@ -3292,9 +3670,6 @@ class OrionHandler(SimpleHTTPRequestHandler):
                 "bbox": bbox_str if bbox_str else None,
             }
             CAMERA_RESPONSE_CACHE[cache_key] = {"timestamp": time.time(), "payload": payload}
-            if len(CAMERA_RESPONSE_CACHE) > 80:
-                oldest_key = min(CAMERA_RESPONSE_CACHE, key=lambda key: CAMERA_RESPONSE_CACHE[key]["timestamp"])
-                CAMERA_RESPONSE_CACHE.pop(oldest_key, None)
             self.send_json(payload, cache_seconds=120)
         except Exception as e:
             print(f"CameraNet error: {e}")
@@ -3307,6 +3682,8 @@ class OrionHandler(SimpleHTTPRequestHandler):
                 "providers": [],
                 "generated": int(time.time()),
             }, cache_seconds=10)
+        finally:
+            CAMERA_CATALOG_SLOTS.release()
 
     def proxy_camera_providers(self):
         if not CAMERANET_AVAILABLE:
@@ -3338,10 +3715,10 @@ class OrionHandler(SimpleHTTPRequestHandler):
 
         try:
             for provider in CAMERA_PROVIDERS.values():
-                provider.cache = {"timestamp": 0, "data": []}
+                provider.invalidate()
 
             CAMERA_RESPONSE_CACHE.clear()
-            cameras, providers_used = get_all_cameras(None, None, None)
+            cameras, providers_used = get_all_cameras(None, None, None, wait_for_refresh=True)
             CAMERA_BY_ID.clear()
             CAMERA_BY_ID.update({str(camera.get("id")): camera for camera in cameras})
             self.send_json({
@@ -3394,8 +3771,19 @@ class OrionHandler(SimpleHTTPRequestHandler):
                 return match.group(0)
             return 'URI="' + proxied_url(absolute) + '"'
 
+        def normalize_codecs(match):
+            def canonical_avc(codec):
+                family, profile, level = codec.groups()
+                profile, level = int(profile), int(level)
+                if profile > 255 or level > 255:
+                    return codec.group(0)
+                return f"{family}.{profile:02x}00{level:02x}"
+            return 'CODECS="' + re.sub(r"\b(avc[13])\.(\d{1,3})\.(\d{1,3})\b", canonical_avc, match.group(1)) + '"'
+
         rewritten = []
         for line in text.splitlines():
+            if line.startswith(("#EXT-X-STREAM-INF:", "#EXT-X-I-FRAME-STREAM-INF:")):
+                line = re.sub(r'CODECS="([^"]+)"', normalize_codecs, line)
             stripped = line.strip()
             if stripped and not stripped.startswith("#"):
                 absolute = urljoin(upstream_url, stripped)
@@ -3431,6 +3819,7 @@ class OrionHandler(SimpleHTTPRequestHandler):
         camera_id = (params.get("id") or params.get("cid") or [""])[0]
         upstream_url = unquote((params.get("url") or [""])[0])
 
+        response_started = False
         try:
             if not upstream_url and camera_id:
                 upstream_url = resolve_fl511_hls(camera_id)["stream_url"]
@@ -3449,11 +3838,10 @@ class OrionHandler(SimpleHTTPRequestHandler):
 
             def fetch_hls(url):
                 request = Request(url, headers=self.camera_hls_request_headers(camera_id, url))
-                with urlopen(request, timeout=18) as response:
-                    return response.read(), response.headers.get("Content-Type", "")
+                return urlopen(request, timeout=18)
 
             try:
-                payload, content_type = fetch_hls(upstream_url)
+                upstream_response = fetch_hls(upstream_url)
             except HTTPError as error:
                 if error.code not in (401, 403, 404, 410, 429, 500, 502, 503, 504) or not camera_id or not is_fl511:
                     raise
@@ -3467,7 +3855,7 @@ class OrionHandler(SimpleHTTPRequestHandler):
                 query = parse_qs(parsed_upstream.query)
                 query["token"] = [fresh_token]
                 upstream_url = urlunparse(parsed_upstream._replace(query=urlencode(query, doseq=True)))
-                payload, content_type = fetch_hls(upstream_url)
+                upstream_response = fetch_hls(upstream_url)
             except (URLError, TimeoutError):
                 if not camera_id or not is_fl511:
                     raise
@@ -3479,30 +3867,50 @@ class OrionHandler(SimpleHTTPRequestHandler):
                 query = parse_qs(parsed_upstream.query)
                 query["token"] = [fresh_token]
                 upstream_url = urlunparse(parsed_upstream._replace(query=urlencode(query, doseq=True)))
-                payload, content_type = fetch_hls(upstream_url)
+                upstream_response = fetch_hls(upstream_url)
 
-            is_playlist = (
-                ".m3u8" in urlparse(upstream_url).path
-                or "mpegurl" in content_type.lower()
-                or payload.startswith(b"#EXTM3U")
-            )
-
-            if is_playlist:
-                payload = self.rewrite_hls_playlist(payload, upstream_url, camera_id)
-                content_type = "application/vnd.apple.mpegurl"
-                cache_seconds = 3
-            else:
-                content_type = content_type or "video/mp2t"
-                cache_seconds = 12
-
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Cache-Control", f"private, max-age={cache_seconds}")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.write_payload(payload)
+            with upstream_response as response:
+                content_type = response.headers.get("Content-Type", "")
+                prefix = response.read(4096)
+                is_playlist = (".m3u8" in urlparse(upstream_url).path.lower()
+                               or "mpegurl" in content_type.lower() or prefix.startswith(b"#EXTM3U"))
+                limit = 512 * 1024 if is_playlist else 16 * 1024 * 1024
+                size = response.headers.get("Content-Length")
+                length = int(size) if size and size.isdecimal() else None
+                if length is not None and length > limit:
+                    raise ValueError("Upstream media exceeds size limit")
+                if is_playlist:
+                    payload = prefix + response.read(limit - len(prefix) + 1)
+                    if len(payload) > limit:
+                        raise ValueError("Upstream playlist exceeds size limit")
+                    prefix = self.rewrite_hls_playlist(payload, upstream_url, camera_id)
+                    length = len(prefix)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl" if is_playlist else (content_type or "video/mp2t"))
+                self.send_header("Cache-Control", f"private, max-age={3 if is_playlist else 12}")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                if length is not None:
+                    self.send_header("Content-Length", str(length))
+                else:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                response_started = True
+                self.wfile.write(prefix)
+                if not is_playlist:
+                    remaining = (length if length is not None else limit) - len(prefix)
+                    while remaining > 0:
+                        chunk = response.read(min(64 * 1024, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+        except CLIENT_DISCONNECT_ERRORS:
+            return
         except Exception as error:
+            if response_started:
+                self.close_connection = True
+                return
             payload = b"CameraNet upstream stream unavailable"
             self.send_response(502)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -3647,160 +4055,35 @@ class OrionHandler(SimpleHTTPRequestHandler):
             "payload": payload,
         }
 
-    def fetch_adsb_point_payload(self):
-        seen = set()
-        states = []
-        provider_used = None
-        generated = int(time.time())
-        last_error = None
-
-        for provider_url in ADSB_POINT_PROVIDERS:
-            provider_states = []
-            provider_name = "adsb.lol" if "adsb.lol" in provider_url else "airplanes.live"
-
-            for area_name, lat, lon, radius in ADSB_SAMPLE_POINTS:
-                try:
-                    url = provider_url.format(lat=lat, lon=lon, radius=radius)
-                    request = Request(url, headers={
-                        "User-Agent": "Project-Orion/1.0 (local aircraft visualization)",
-                        "Accept": "application/json",
-                    })
-                    with urlopen(request, timeout=4) as response:
-                        upstream = json.loads(response.read().decode("utf-8", errors="replace"))
-                except UPSTREAM_PAYLOAD_ERRORS as error:
-                    last_error = error
-                    continue
-
-                for aircraft in upstream.get("ac") or []:
-                    normalized = self.normalize_adsb_aircraft(aircraft, generated, provider_name, area_name)
-                    if not normalized:
-                        continue
-                    key = normalized.get("icao24") or f"{normalized.get('lat')},{normalized.get('lon')},{normalized.get('callsign')}"
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    provider_states.append(normalized)
-
-                if len(provider_states) >= 1800:
-                    break
-
-            if provider_states:
-                provider_used = provider_name
-                states = provider_states[:8000]
-                break
-
-        if not states:
-            if last_error is not None:
-                raise last_error
-            raise URLError("No public ADS-B point data returned")
-
-        return {
-            "source": f"{provider_used} public ADS-B point feeds",
-            "mode": "public",
-            "time": generated,
-            "count": len(states),
-            "states": states,
-        }
-
-    def normalize_adsb_aircraft(self, aircraft, generated, provider, area_name):
-        lon = aircraft.get("lon")
-        lat = aircraft.get("lat")
-
-        try:
-            lon = float(lon)
-            lat = float(lat)
-        except (TypeError, ValueError):
-            return None
-
-        if not (-180 <= lon <= 180 and -90 <= lat <= 90):
-            return None
-
-        raw_alt = aircraft.get("alt_geom")
-        if raw_alt is None:
-            raw_alt = aircraft.get("alt_baro")
-
-        on_ground = str(raw_alt).lower() == "ground"
-        try:
-            altitude_m = 0 if on_ground else max(0.0, float(raw_alt) * 0.3048)
-        except (TypeError, ValueError):
-            altitude_m = 0
-
-        try:
-            velocity = float(aircraft.get("gs") or 0) * 0.514444
-        except (TypeError, ValueError):
-            velocity = 0
-
-        try:
-            heading = float(aircraft.get("track") or aircraft.get("true_heading") or aircraft.get("mag_heading") or 0)
-        except (TypeError, ValueError):
-            heading = 0
-
-        hex_id = str(aircraft.get("hex") or "").strip()
-        callsign = str(aircraft.get("flight") or aircraft.get("r") or hex_id or "ADSB").strip()
-
-        return {
-            "icao24": hex_id,
-            "callsign": callsign,
-            "country": aircraft.get("dbFlags") or provider,
-            "timestamp": generated,
-            "lon": lon,
-            "lat": lat,
-            "altitude": altitude_m,
-            "onGround": on_ground,
-            "velocity": velocity,
-            "heading": heading,
-            "verticalRate": aircraft.get("baro_rate"),
-            "category": aircraft.get("category") or aircraft.get("t") or "aircraft",
-            "registration": aircraft.get("r"),
-            "aircraftType": aircraft.get("t"),
-            "provider": provider,
-            "coverageArea": area_name,
-        }
-
-    def normalize_aircraft_states(self, states):
-        normalized = []
-
-        for state in states:
-            if len(state) < 11:
-                continue
-
-            lon = state[5]
-            lat = state[6]
-
-            if lon is None or lat is None:
-                continue
-
-            normalized.append(
-                {
-                    "icao24": state[0],
-                    "callsign": (state[1] or state[0] or "AIRCRAFT").strip(),
-                    "country": state[2],
-                    "timestamp": state[3] or state[4],
-                    "lon": lon,
-                    "lat": lat,
-                    "altitude": state[13] if len(state) > 13 and state[13] is not None else state[7],
-                    "onGround": state[8],
-                    "velocity": state[9],
-                    "heading": state[10],
-                    "verticalRate": state[11] if len(state) > 11 else None,
-                    "category": state[17] if len(state) > 17 else None,
-                }
-            )
-
-            if len(normalized) >= 8000:
-                break
-
-        return normalized
-
     def send_json(self, payload, cache_seconds=15, status=200):
         encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         try:
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            headers = getattr(self, "headers", {})
+            compressed = False
+            for entry in headers.get("Accept-Encoding", "").split(","):
+                parts = [part.strip() for part in entry.lower().split(";")]
+                if parts[0] == "gzip" and (len(parts) == 1 or re.fullmatch(r"q=(?:1(?:\.0{0,3})?|0\.(?=[0-9]*[1-9])[0-9]{1,3})", parts[1])):
+                    compressed = len(encoded) >= 1024
+                    break
+            if compressed:
+                encoded = gzip.compress(encoded, compresslevel=4, mtime=0)
+            conditional = status == 200 and getattr(self, "command", None) in {"GET", "HEAD"}
+            etag = '"' + hashlib.sha256(encoded).hexdigest() + '"' if conditional else None
+            tags = [tag.strip().removeprefix("W/") for tag in headers.get("If-None-Match", "").split(",")]
+            unchanged = etag is not None and ("*" in tags or etag in tags)
+            self.send_response(304 if unchanged else status)
+            self.send_header("Vary", "Accept-Encoding")
             self.send_header("Cache-Control", f"private, max-age={cache_seconds}")
-            self.send_header("Content-Length", str(len(encoded)))
+            if etag:
+                self.send_header("ETag", etag)
+            if not unchanged:
+                self.send_header("Content-Type", "application/json")
+                if compressed:
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(encoded)))
             self.end_headers()
-            self.write_payload(encoded)
+            if not unchanged and getattr(self, "command", None) != "HEAD":
+                self.write_payload(encoded)
         except CLIENT_DISCONNECT_ERRORS:
             pass
 
@@ -3818,9 +4101,26 @@ class OrionHTTPServer(ThreadingHTTPServer):
 
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 4173
+    from orion_feed_store import FeedStore, RefreshWorker
     server = OrionHTTPServer(("127.0.0.1", port), OrionHandler)
+    TILE_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+    server.feed_store = FeedStore(TILE_CACHE_ROOT / "observations.sqlite3")
+    server.feed_event_slots = threading.BoundedSemaphore(8)
+    server.feed_store.start()
+    server.aircraft_worker = RefreshWorker("aircraft", AircraftSource().fetch, server.feed_store.stop,
+                                           interval=35, max_stale=900)
+    server.forecast_workers = {
+        model: RefreshWorker(model, lambda selected=model: weather_forecast("temperature", selected),
+                             server.feed_store.stop, interval=1810, max_stale=5400)
+        for model in ("best_match", "gfs_seamless", "icon_seamless")
+    }
+    threading.Thread(target=maintain_imagery_cache, args=(server.feed_store.stop,), daemon=True).start()
     print(f"Project Orion server running at http://127.0.0.1:{port}/", flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.feed_store.stop.set()
+        server.server_close()
 
 
 if __name__ == "__main__":

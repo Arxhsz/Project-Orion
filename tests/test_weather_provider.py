@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+import time
 import unittest
 from unittest.mock import patch
 import weather_provider as weather
@@ -39,6 +41,15 @@ class WeatherProviderTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 weather.forecast('wind', 'https://attacker.invalid')
             request.assert_not_called()
+
+    def test_warm_forecast_does_not_wait_for_another_models_refresh(self):
+        entry = (time.monotonic(), self.records())
+        with patch.object(weather, '_CACHE', {'gfs_seamless': entry}):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with weather._MODEL_LOCKS['best_match']:
+                    pending = pool.submit(weather.forecast, 'temperature', 'gfs_seamless')
+                    result = pending.result(timeout=2)
+        self.assertEqual('forecast', result['mode'])
 
     def test_no_fabricated_hazards_and_latest_geometry(self):
         self.assertEqual(normalize_events({'events': []}, 'volcanoes')['features'], [])

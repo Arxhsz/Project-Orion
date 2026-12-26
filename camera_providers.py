@@ -8,6 +8,7 @@ import gzip
 import re
 import html
 import math
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FutureTimeoutError
 
 
@@ -91,6 +92,9 @@ def proxied_snapshot(camera_id, upstream_url):
     return f"/camera/snapshot?id={camera_id}", upstream_url
 
 
+CAMERA_REFRESH_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="camera-provider")
+
+
 class CameraProvider:
     
     def __init__(self):
@@ -100,6 +104,9 @@ class CameraProvider:
         self.state_bbox = None
         self.cache = {"timestamp": 0, "data": []}
         self.cache_ttl = 600
+        self.refresh_lock = threading.Lock()
+        self.refresh_future = None
+        self.next_retry = 0
         self.health = "unknown"
         self.last_error = None
         self.last_success = None
@@ -114,46 +121,55 @@ class CameraProvider:
     def normalize_camera(self, raw_camera):
         raise NotImplementedError
 
-    def get_cameras(self, bbox=None):
-        if bbox and self.state_bbox and not state_bbox_intersects(bbox, self.state_bbox):
-            return []
+    def invalidate(self):
+        with self.refresh_lock:
+            self.cache = {**self.cache, "invalidated": True}
+            self.next_retry = 0
 
-        now = time.time()
-        if now - self.cache["timestamp"] < self.cache_ttl and self.cache["data"]:
-            cameras = self.cache["data"]
-        else:
-            try:
-                raw_cameras = self.fetch_cameras(bbox)
-                cameras = []
-                for raw_camera in raw_cameras:
-                    if not raw_camera:
-                        continue
+    def _refresh(self, bbox):
+        started = time.time()
+        try:
+            cameras = []
+            for raw_camera in self.fetch_cameras(bbox):
+                if raw_camera:
                     normalized = self.normalize_camera(raw_camera)
                     if normalized:
                         cameras.append(normalized)
-                self.cache = {"timestamp": now, "data": cameras}
-                self.health = "online" if cameras else "empty"
-                self.last_error = None
-                self.last_success = now
-                self.consecutive_failures = 0
-                self.consecutive_successes += 1
-            except Exception as e:
-                print(f"Error fetching {self.name}: {e}")
-                self.health = "degraded" if self.cache.get("data") else "offline"
-                self.last_error = str(e)
-                self.last_failure = now
+        except Exception as error:
+            with self.refresh_lock:
+                self.health = "degraded" if self.cache["data"] else "offline"
+                self.last_error = type(error).__name__
+                self.last_failure = started
                 self.consecutive_failures += 1
                 self.consecutive_successes = 0
+                self.next_retry = time.monotonic() + min(300, 15 * 2 ** min(self.consecutive_failures, 5))
+            return
+        with self.refresh_lock:
+            self.cache = {"timestamp": time.time(), "data": cameras}
+            self.health = "online" if cameras else "empty"
+            self.last_error = None
+            self.last_success = self.cache["timestamp"]
+            self.next_retry = 0
+            self.consecutive_failures = 0
+            self.consecutive_successes += 1
 
-                if self.cache.get("data") and now - self.cache["timestamp"] < self.stale_ttl:
-                    cameras = self.cache["data"]
-                else:
-                    return []
-        
-        if bbox and not self.supports_bbox and cameras:
+    def get_cameras(self, bbox=None, *, wait_for_refresh=False):
+        if bbox and self.state_bbox and not state_bbox_intersects(bbox, self.state_bbox):
+            return []
+        with self.refresh_lock:
+            current = self.cache
+            age = time.time() - current["timestamp"]
+            refresh = (current.get("invalidated") or age >= self.cache_ttl) and time.monotonic() >= self.next_retry
+            if refresh and (self.refresh_future is None or self.refresh_future.done()):
+                self.refresh_future = CAMERA_REFRESH_POOL.submit(self._refresh, bbox if self.supports_bbox else None)
+            future = self.refresh_future if refresh else None
+        if future is not None and (wait_for_refresh or not current["timestamp"] or age >= self.stale_ttl):
+            future.result()
+            current = self.cache
+        cameras = current["data"] if time.time() - current["timestamp"] < self.stale_ttl else []
+        if bbox:
             west, south, east, north = bbox
             cameras = [c for c in cameras if west <= c["lon"] <= east and south <= c["lat"] <= north]
-        
         return cameras
 
 
@@ -1348,7 +1364,7 @@ def live_camera_record(camera, allow_resolver=True):
     return record
 
 
-def get_all_cameras(bbox=None, provider_filter=None, state_filter=None):
+def get_all_cameras(bbox=None, provider_filter=None, state_filter=None, *, wait_for_refresh=False):
     all_cameras = []
     providers_used = []
     
@@ -1366,7 +1382,7 @@ def get_all_cameras(bbox=None, provider_filter=None, state_filter=None):
 
     def load_provider(provider):
         try:
-            cameras = provider.get_cameras(bbox)
+            cameras = provider.get_cameras(bbox, wait_for_refresh=True) if wait_for_refresh else provider.get_cameras(bbox)
             if state_filter:
                 cameras = [c for c in cameras if c.get("state") == state_filter]
             

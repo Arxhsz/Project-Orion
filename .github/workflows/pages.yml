@@ -26,6 +26,14 @@ jobs:
         uses: actions/checkout@v7
       - name: Install snapshot dependencies
         run: python -m pip install -r requirements.txt
+      - name: Validate JavaScript
+        run: |
+          npm run check:js
+          npm test
+      - name: Validate Python
+        run: |
+          python tools/generate_local_api.py --check
+          npm run test:python
       - name: Build Pages data snapshots
         timeout-minutes: 15
         run: python build_pages_data.py

@@ -1203,6 +1203,7 @@
   function imageryConfigurationSignature() {
     return JSON.stringify({
       frame: timelineRefreshKey(state.date),
+      comparePresentation: state.compareMode ? comparePresentation : null,
       compareFrame: state.compareMode ? formatDate(effectiveGibsDate(state.compareDate)) : null,
       compareMode: state.compareMode,
       cleanEarth: state.cleanEarth,
@@ -6486,6 +6487,7 @@ void main() {
   var playbackPrepareToken = 0;
   var playbackPreparing = false;
   var timelineLoop = true;
+  var comparePresentation = "swipe";
   var zoomWeatherModeConfig = {
     radar: {
       label: "Radar",
@@ -6916,7 +6918,7 @@ void main() {
       this.setAttribute("aria-expanded", String(expanded));
       this.setAttribute("aria-label", expanded ? "Collapse map legend" : "Expand map legend");
     });
-    document.body.appendChild(weatherModeLegend);
+    document.querySelector(".weather-map-block").appendChild(weatherModeLegend);
     return weatherModeLegend;
   }
 
@@ -10553,7 +10555,7 @@ void main() {
     return "static";
   }
 
-  function addLayer(key, date, splitDirection, fadeAlpha) {
+  function addLayer(key, date, splitDirection, fadeAlpha, comparisonOverlay) {
     var definition = layerDefinitions[key];
     var providerFrameKey = imageryProviderFrameKey(key, date);
     var normalizedSplit = splitDirection === Cesium.SplitDirection.LEFT
@@ -10566,6 +10568,7 @@ void main() {
         candidate.orionKey === key &&
         candidate.orionProviderFrameKey === providerFrameKey &&
         candidate.splitDirection === normalizedSplit &&
+        !!candidate.orionComparisonOverlay === !!comparisonOverlay &&
         imageryLayerExists(candidate);
     });
     var reused = !!imageryLayer;
@@ -10576,6 +10579,7 @@ void main() {
       imageryLayer = viewer.imageryLayers.addImageryProvider(createGibsProvider(definition, date));
     }
 
+    imageryLayer.orionComparisonOverlay = !!comparisonOverlay;
     imageryLayer.orionKey = key;
     imageryLayer.orionProviderFrameKey = providerFrameKey;
     imageryLayer.orionTargetAlpha = definition.alpha;
@@ -10653,9 +10657,10 @@ void main() {
   function buildImageryLayerList(fadeAlpha) {
     var layers = [];
     var fullAlpha = fadeAlpha === undefined ? 1 : fadeAlpha;
-    var rightSplit = state.compareMode ? Cesium.SplitDirection.RIGHT : Cesium.SplitDirection.NONE;
+    var swipe = state.compareMode && comparePresentation === "swipe";
+    var rightSplit = swipe ? Cesium.SplitDirection.RIGHT : Cesium.SplitDirection.NONE;
 
-    if (state.compareMode) {
+    if (swipe) {
       layers.push(addLayer("trueColor", state.compareDate, Cesium.SplitDirection.LEFT, fullAlpha));
     }
 
@@ -10682,6 +10687,10 @@ void main() {
     });
 
     ensureBaseImageryFallback(layers, fullAlpha);
+
+    if (state.compareMode && comparePresentation === "opacity") {
+      layers.push(addLayer("trueColor", state.compareDate, Cesium.SplitDirection.NONE, fullAlpha, true));
+    }
 
     if (state.layers.labels) {
       layers.push(addLayer("labels", state.date, Cesium.SplitDirection.NONE, fullAlpha));
@@ -11227,7 +11236,7 @@ void main() {
     document.getElementById("timelineLoop").addEventListener("click", function () {
       timelineLoop = !timelineLoop;
       this.setAttribute("aria-pressed", String(timelineLoop));
-      this.textContent = timelineLoop ? "Loop on" : "Loop off";
+
     });
     document.getElementById("forecastModel").addEventListener("change", function () {
       if (Orion.Weather.fields[state.weatherMapMode]) setZoomWeatherMapMode(state.weatherMapMode, true);
@@ -11575,15 +11584,22 @@ void main() {
     (function () {
       var HUD_HIDDEN_KEY = "orion:hudHidden";
       var hideBtn = document.getElementById("hudHideToggle");
+      var restoreBtn = document.getElementById("hudRestoreButton");
 
       function setHudHidden(hidden) {
         document.body.classList.toggle("hud-hidden", hidden);
+        restoreBtn.hidden = !hidden;
         if (hideBtn) {
           hideBtn.textContent = hidden ? "[+]" : "[-]";
           hideBtn.setAttribute("aria-label", hidden ? "Show all panels" : "Hide all panels");
         }
         try { window.localStorage.setItem(HUD_HIDDEN_KEY, hidden ? "1" : "0"); } catch (e) {}
       }
+
+      restoreBtn.addEventListener("click", function () {
+        setHudHidden(false);
+        hideBtn.focus();
+      });
 
       if (window.localStorage.getItem(HUD_HIDDEN_KEY) === "1") {
         setHudHidden(true);
@@ -11592,6 +11608,7 @@ void main() {
       if (hideBtn) {
         hideBtn.addEventListener("click", function () {
           setHudHidden(!document.body.classList.contains("hud-hidden"));
+          if (!restoreBtn.hidden) restoreBtn.focus();
         });
       }
 
@@ -11668,6 +11685,7 @@ void main() {
     elements.compareRange.addEventListener("input", function (event) {
       var previousTileKey = timelineRefreshKey(state.compareDate);
       state.compareDate = clampTimelineDate(dateFromRange(event.target.value));
+      if (comparePresentation === "lens") syncComparisonLens();
       updateTimelineLabels();
 
       if (timelineRefreshKey(state.compareDate) !== previousTileKey) {
@@ -11679,10 +11697,58 @@ void main() {
     elements.splitRange.addEventListener("input", function (event) {
       state.splitPosition = Number(event.target.value);
       updateSplitPosition();
+      if (comparePresentation === "lens") syncComparisonLens();
       if (viewer) {
         viewer.scene.splitPosition = state.splitPosition;
+        if (comparePresentation === "opacity") {
+          for (var layerIndex = 0; layerIndex < viewer.imageryLayers.length; layerIndex++) {
+            var layer = viewer.imageryLayers.get(layerIndex);
+            if (layer.orionComparisonOverlay) applyLayerDisplayAlpha(layer);
+          }
+        }
         viewer.scene.requestRender();
       }
+    });
+
+    document.getElementById("comparePresentation").addEventListener("change", function () {
+      comparePresentation = this.value;
+      elements.splitDivider.hidden = !state.compareMode || comparePresentation !== "swipe";
+      document.getElementById("compareAmountLabel").textContent =
+        { swipe: "Split", opacity: "Opacity", lens: "Lens size" }[comparePresentation];
+      syncComparisonLens();
+      scheduleImageryRefresh();
+    });
+
+    var splitHandle = document.getElementById("splitHandle");
+    function moveComparisonSplit(value) {
+      var range = elements.splitRange;
+      range.value = String(clamp(value, Number(range.min), Number(range.max)));
+      range.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+
+    function moveSplitToPointer(event) {
+      var bounds = viewer.canvas.getBoundingClientRect();
+      if (bounds.width) moveComparisonSplit((event.clientX - bounds.left) / bounds.width);
+    }
+
+    splitHandle.addEventListener("pointerdown", function (event) {
+      if (!viewer || !event.isPrimary || event.button !== 0) return;
+      splitHandle.setPointerCapture(event.pointerId);
+      moveSplitToPointer(event);
+    });
+    splitHandle.addEventListener("pointermove", function (event) {
+      if (splitHandle.hasPointerCapture(event.pointerId)) moveSplitToPointer(event);
+    });
+    splitHandle.addEventListener("keydown", function (event) {
+      var range = elements.splitRange;
+      var step = Number(range.step);
+      var changes = {
+        ArrowLeft: -step, ArrowDown: -step, ArrowRight: step, ArrowUp: step,
+        Home: Number(range.min) - state.splitPosition, End: Number(range.max) - state.splitPosition
+      };
+      if (!Object.hasOwn(changes, event.key)) return;
+      event.preventDefault();
+      moveComparisonSplit(state.splitPosition + changes[event.key]);
     });
 
     elements.prevDay.addEventListener("click", function () {
@@ -11714,7 +11780,8 @@ void main() {
     });
 
     document.addEventListener("keydown", function (event) {
-      if (event.target && ["INPUT", "SELECT", "TEXTAREA"].indexOf(event.target.tagName) !== -1) {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey ||
+          (event.target instanceof Element && event.target.closest("input, select, textarea, button, a, [contenteditable], [role=slider]"))) {
         return;
       }
 
@@ -11731,6 +11798,9 @@ void main() {
   function installGlobeClickHandler() {
     clickHandler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
     clickHandler.setInputAction(function (movement) {
+      if (window.OrionMapTools?.isMeasuring() && window.OrionMapTools.recordMeasurement(
+        viewer.camera.pickEllipsoid(movement.position, viewer.scene.globe.ellipsoid)
+      )) return;
       var picked = viewer.scene.pick(movement.position);
 
       if (window.CameraNet && CameraNet.onClick(viewer, picked)) {
@@ -12306,16 +12376,9 @@ void main() {
     setDate(nextDate, true);
   }
 
-  function setCommandButton(button, label, icon) {
-    if (!button) {
-      return;
-    }
-
-    button.textContent = label;
-
-    if (icon) {
-      button.dataset.icon = icon;
-    }
+  function setTimelineButtonLabel(button, label) {
+    button.setAttribute("aria-label", label);
+    button.title = label;
   }
 
   function setPlaying(isPlaying, prepared) {
@@ -12325,8 +12388,8 @@ void main() {
       weatherLive = false;
       var token = ++playbackPrepareToken;
       playbackPreparing = true;
-      setCommandButton(elements.playPause, "CANCEL", "×");
-      elements.playPause.setAttribute("aria-label", "Cancel frame buffering");
+      elements.playPause.dataset.playback = "cancel";
+      setTimelineButtonLabel(elements.playPause, "Cancel frame buffering");
       (isZoomWeatherMapMode(state.weatherMapMode) ? prepareWeatherPlayback(token) : prepareGibsPlayback(token)).then(function () {
         if (token !== playbackPrepareToken) return;
         playbackPreparing = false;
@@ -12341,8 +12404,8 @@ void main() {
     if (isPlaying) weatherLive = false;
     state.playing = isPlaying;
     syncSimulationClock(isPlaying ? "playback" : (state.tracking.live ? "live" : "historical"));
-    setCommandButton(elements.playPause, isPlaying ? "PAUSE" : "PLAY", isPlaying ? "||" : ">");
-    elements.playPause.setAttribute("aria-label", isPlaying ? "Pause timeline" : "Play timeline");
+    elements.playPause.dataset.playback = isPlaying ? "pause" : "play";
+    setTimelineButtonLabel(elements.playPause, isPlaying ? "Pause timeline" : "Play timeline");
 
     window.cancelAnimationFrame(playbackFrame);
     lastPlaybackTimestamp = 0;
@@ -12453,25 +12516,94 @@ void main() {
     elements.timelineModeHourly.disabled = !!activeTimelineBounds();
     elements.timelineModeHourly.classList.toggle("active", !updatesMode);
     elements.timelineModeUpdates.classList.toggle("active", updatesMode);
+    elements.timelineModeHourly.setAttribute("aria-pressed", String(!updatesMode));
+    elements.timelineModeUpdates.setAttribute("aria-pressed", String(updatesMode));
     elements.timelineRange.step = "1";
     elements.compareRange.step = "1";
-    setCommandButton(elements.prevDay, updatesMode ? cadence.shortLabel : "1H", "<");
-    setCommandButton(elements.nextDay, updatesMode ? cadence.shortLabel : "1H", ">");
-    elements.prevDay.setAttribute("aria-label", updatesMode ? "Previous " + cadence.longLabel + " map update" : "Previous hour");
-    elements.nextDay.setAttribute("aria-label", updatesMode ? "Next " + cadence.longLabel + " map update" : "Next hour");
+    setTimelineButtonLabel(elements.prevDay, updatesMode ? "Previous " + cadence.longLabel + " map update" : "Previous hour");
+    setTimelineButtonLabel(elements.nextDay, updatesMode ? "Next " + cadence.longLabel + " map update" : "Next hour");
 
     Array.prototype.forEach.call(elements.speedSelect.options, function (option) {
       option.textContent = option.value + (updatesMode ? " " + cadence.speedLabel : " h/s");
     });
   }
 
+  var comparisonLens = null;
+
+  function syncComparisonLens() {
+    if (!state.compareMode || comparePresentation !== "lens" || !viewer) {
+      if (comparisonLens) {
+        comparisonLens.dispose();
+        comparisonLens = null;
+      }
+      return;
+    }
+    if (!comparisonLens) {
+      var container = document.createElement("div");
+      container.className = "orion-comparison-lens";
+      container.setAttribute("aria-hidden", "true");
+      document.getElementById("cesiumContainer").after(container);
+      var lens;
+      try {
+        lens = new Cesium.CesiumWidget(container, {
+          baseLayer: false, requestRenderMode: true,
+          terrainProvider: new Cesium.EllipsoidTerrainProvider(),
+          creditContainer: elements.cesiumCredit
+        });
+      } catch (error) {
+        container.remove();
+        showToast("Comparison lens could not start WebGL.");
+        return;
+      }
+      lens.scene.screenSpaceCameraController.enableInputs = false;
+      lens.scene.globe.enableLighting = viewer.scene.globe.enableLighting;
+      var centerLens = function (event) {
+        container.style.setProperty("--lens-x", event.clientX + "px");
+        container.style.setProperty("--lens-y", event.clientY + "px");
+      };
+      function syncView() {
+        container.hidden = viewer.scene.mode !== Cesium.SceneMode.SCENE3D;
+        if (container.hidden) return;
+        var camera = viewer.camera;
+        lens.camera.setView({ destination: camera.positionWC, orientation: { direction: camera.directionWC, up: camera.upWC } });
+        lens.clock.currentTime = viewer.clock.currentTime;
+        lens.scene.requestRender();
+      }
+      var removeRender = viewer.scene.postRender.addEventListener(syncView);
+      viewer.canvas.addEventListener("pointermove", centerLens);
+      comparisonLens = {
+        widget: lens,
+        container: container,
+        frame: null,
+        dispose: function () {
+          removeRender();
+          viewer.canvas.removeEventListener("pointermove", centerLens);
+          lens.destroy();
+          container.remove();
+        }
+      };
+      syncView();
+    }
+    var frame = imageryProviderFrameKey("trueColor", state.compareDate);
+    if (comparisonLens.frame !== frame) {
+      var layers = comparisonLens.widget.scene.imageryLayers;
+      var provider = createGibsProvider(layerDefinitions.trueColor, state.compareDate);
+      layers.removeAll(true);
+      layers.addImageryProvider(provider);
+      comparisonLens.frame = frame;
+    }
+    comparisonLens.container.style.setProperty("--lens-radius", (40 + state.splitPosition * 130) + "px");
+    comparisonLens.widget.scene.requestRender();
+  }
+
   function setCompareMode(enabled) {
     state.compareMode = enabled;
     elements.compareControls.hidden = !enabled;
-    elements.splitDivider.hidden = !enabled;
+    elements.splitDivider.hidden = !enabled || comparePresentation !== "swipe";
     elements.compareToggle.textContent = enabled ? "Exit compare" : "Split compare";
     updateSplitPosition();
-    
+    syncComparisonLens();
+
     if (viewer) {
       syncImagerySplitMode();
     }
@@ -12480,7 +12612,9 @@ void main() {
   }
 
   function updateSplitPosition() {
-    document.documentElement.style.setProperty("--split-position", (state.splitPosition * 100).toFixed(1) + "%");
+    var percent = Math.round(state.splitPosition * 100);
+    document.documentElement.style.setProperty("--split-position", percent + "%");
+    document.getElementById("splitHandle").setAttribute("aria-valuenow", String(percent));
   }
 
   function updateTimelineLabels() {
@@ -12959,6 +13093,10 @@ void main() {
       return;
     }
 
+    if (layer.orionComparisonOverlay) {
+      layer.alpha = state.splitPosition * (layer.orionFadeAlpha ?? 1);
+      return;
+    }
     var targetAlpha = typeof layer.orionTargetAlpha === "number" ? layer.orionTargetAlpha : 1;
     var fadeAlpha = typeof layer.orionFadeAlpha === "number" ? layer.orionFadeAlpha : 1;
     var height = viewer && viewer.camera ? viewer.camera.positionCartographic.height : 0;
@@ -13287,6 +13425,10 @@ void main() {
       clickHandler.destroy();
     }
   });
+
+  if (window.OrionMapTools) window.OrionMapTools.setTime = function (date) {
+    if (isValidDate(date)) setDate(date, true);
+  };
 
   window.OrionImagery = {
     hardReset: hardResetImagery,

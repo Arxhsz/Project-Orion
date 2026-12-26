@@ -1,12 +1,13 @@
 """Public event metadata; visual effects are illustrative, never hazard forecasts."""
-import json
 import math
 import threading
 import time
 from urllib.request import Request, urlopen
 
+from orion_upstream import read_provider_json
+
 _CACHE = {}
-_LOCK = threading.Lock()
+_LOCKS = {category: threading.Lock() for category in ('wildfires', 'volcanoes')}
 
 
 def normalize_events(data, category):
@@ -57,16 +58,14 @@ def normalize_volcanoes(data):
 def hazards(category):
     if category not in ('volcanoes', 'wildfires'):
         raise ValueError('Unsupported hazard category')
-    with _LOCK:
+    with _LOCKS[category]:
         cached = _CACHE.get(category)
         if cached and time.monotonic() - cached[0] < 300:
             return cached[1]
         url = ('https://volcanoes.usgs.gov/vsc/api/volcanoApi/geojson' if category == 'volcanoes' else
                'https://eonet.gsfc.nasa.gov/api/v3/events?category=wildfires&days=30&status=open&limit=200')
-        with urlopen(Request(url, headers={'User-Agent': 'Project-Orion/1.2'}), timeout=15) as response:
-            raw = response.read(2 * 1024 * 1024 + 1)
-        if len(raw) > 2 * 1024 * 1024:
-            raise ValueError('Event response exceeds size limit')
-        payload = normalize_volcanoes(json.loads(raw)) if category == 'volcanoes' else normalize_events(json.loads(raw), category)
+        request = Request(url, headers={"User-Agent": "Project-Orion/1.2"})
+        data = read_provider_json(request, timeout=15, max_bytes=2 * 1024 * 1024, open_url=urlopen)
+        payload = normalize_volcanoes(data) if category == 'volcanoes' else normalize_events(data, category)
         _CACHE[category] = (time.monotonic(), payload)
         return payload

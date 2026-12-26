@@ -6,7 +6,7 @@ const errors=[];page.on('pageerror',e=>errors.push(e.message));
 await page.route('**/__orion_dev/version',r=>r.fulfill({status:404}));
 await page.addInitScript(()=>{localStorage.setItem('orion_onboarding_complete','true');localStorage.setItem('orion_changelog_dismissed','1.1.2-map-reliability');localStorage.setItem('orion:shellVersion','4');});
 try {
- await page.goto('http://127.0.0.1:4174/');
+ await page.goto(process.env.ORION_TEST_URL || 'http://127.0.0.1:4174/');
  await page.waitForFunction(()=>window.viewer&&document.getElementById('restartTutorial'));
  await page.waitForFunction(()=>!document.getElementById('orionLoadingScreen'),null,{timeout:60000});
  const compact=await page.evaluate(()=>{const panel=document.getElementById('telemetryPanel');if(!panel.classList.contains('collapsed'))document.getElementById('telemetryPanelToggle').click();const nav=document.querySelector('.orion-mobile-nav').getBoundingClientRect();return {panelHidden:getComputedStyle(panel).display==='none',navBottom:nav.bottom,viewport:innerHeight};});
@@ -26,7 +26,10 @@ try {
  await page.getByRole('button',{name:'Skip Tutorial',exact:true}).click();
  assert.equal(await page.locator('#orionOnboarding').count(),0);
  await page.waitForFunction(()=>document.querySelector('.weather-legend-toggle'),null,{timeout:60000});
- const legend=page.locator('.weather-mode-legend');
+ assert.equal(await page.locator('body > .weather-mode-legend').count(),0);
+ await page.locator('.orion-mobile-nav').getByRole('button',{name:'More',exact:true}).click();
+ await page.locator('#workspace-tab-explore').click();
+ const legend=page.locator('.weather-map-block .weather-mode-legend');
  assert.ok((await legend.boundingBox()).height<60);
  await page.locator('.weather-legend-toggle').click();
  assert.equal(await page.locator('.weather-legend-toggle').getAttribute('aria-expanded'),'true');

@@ -1,15 +1,25 @@
-import { chromium } from 'playwright';
+import { chromium, webkit } from 'playwright';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 const chrome = process.env.ORION_BROWSER_EXECUTABLE || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const browser = await chromium.launch({ headless: true, executablePath: fs.existsSync(chrome) ? chrome : undefined });
+const browser = process.env.ORION_BROWSER === "webkit"
+  ? await webkit.launch()
+  : await chromium.launch({ headless: true, executablePath: fs.existsSync(chrome) ? chrome : undefined });
 const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
 const errors = [];
+const mediaResponses = [];
+page.on('response', response => {
+  if (new URL(response.url()).pathname === '/camera/hls') {
+    mediaResponses.push({ status: response.status(), type: response.headers()['content-type'] });
+  }
+});
 page.on('pageerror', error => errors.push(error.message));
 await page.route('**/__orion_dev/version', route => route.fulfill({ status: 404 }));
+let releaseHealth;
+const healthGate = new Promise(resolve => { releaseHealth = resolve; });
 await page.route('**/camera/health*', async route => {
-  await new Promise(resolve => setTimeout(resolve, 8000));
+  await healthGate;
   await route.continue();
 });
 await page.addInitScript(() => {
@@ -19,10 +29,9 @@ await page.addInitScript(() => {
 });
 
 try {
-  await page.goto(process.env.ORION_TEST_URL || 'http://127.0.0.1:4174/', { waitUntil: 'load' });
+  await page.goto(process.env.ORION_TEST_URL || 'http://127.0.0.1:4174/', { waitUntil: 'domcontentloaded', timeout: 60000 });
   await page.waitForFunction(() => window.CameraNet && window.viewer && !document.getElementById('orionLoadingScreen'), null, { timeout: 60000 });
 
-  const startedAt = Date.now();
   const selected = await page.evaluate(() => {
     const camera = {
       id: 'caltrans-d4-283',
@@ -33,19 +42,30 @@ try {
       lon: -122.207,
       stream_type: 'hls',
       stream_available: true,
-      stream_url: location.origin + '/camera/hls?url=' + encodeURIComponent('https://wzmedia.dot.ca.gov/D4/W580_at_35th_Av.stream/playlist.m3u8') + '&cid=caltrans-d4-283'
+      stream_url: '/camera/hls?url=' + encodeURIComponent('https://wzmedia.dot.ca.gov/D4/W580_at_35th_Av.stream/playlist.m3u8') + '&cid=caltrans-d4-283'
     };
     CameraNet.state.cameras = [camera];
-    return CameraNet.selectCameraById(viewer, camera.id);
+    return {
+      accepted: CameraNet.selectCameraById(viewer, camera.id),
+      videoAttached: !!document.getElementById('cameraNetVideo')
+    };
   });
-  assert.equal(selected, true);
-  await page.locator('#cameraNetVideo').waitFor({ state: 'attached', timeout: 3500 });
-  assert.ok(Date.now() - startedAt < 4000, 'Player creation was blocked by the independent health probe');
+  assert.deepEqual(selected, { accepted: true, videoAttached: true });
+  releaseHealth();
 
-  await page.waitForFunction(() => {
-    const video = document.getElementById('cameraNetVideo');
-    return video && video.readyState >= 2 && CameraNet.state.playbackPhase === 'playing';
-  }, null, { timeout: 35000 });
+  try {
+    await page.waitForFunction(() => {
+      const video = document.getElementById('cameraNetVideo');
+      return video && video.readyState >= 2 && CameraNet.state.playbackPhase === 'playing';
+    }, null, { timeout: 45000 });
+  } catch (error) {
+    console.error(await page.evaluate(() => ({
+      status: CameraNet.state.playbackPhase,
+      message: document.getElementById('cameraFrame').textContent,
+      mediaError: document.getElementById('cameraNetVideo')?.error?.code
+    })), mediaResponses, errors);
+    throw error;
+  }
 
   await page.locator('#cameraNetVideo').evaluate(video => video.dispatchEvent(new Event('waiting')));
   await page.waitForFunction(() => CameraNet.state.playbackPhase === 'buffering');
@@ -64,5 +84,6 @@ try {
   assert.deepEqual(errors, []);
   console.log('CameraNet starts before health checks, plays HLS, exposes buffering state, and releases playback on close.');
 } finally {
+  releaseHealth();
   await browser.close();
 }

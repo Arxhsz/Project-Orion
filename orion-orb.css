@@ -5,12 +5,7 @@
   position: relative;
   display: inline-block;
   isolation: isolate;
-  border-color: rgba(var(--orb-color), 0.72) !important;
   box-shadow: 0 0 14px rgba(var(--orb-color), 0.16), inset 0 0 8px rgba(var(--orb-color), 0.12);
-  background:
-    linear-gradient(90deg, transparent 47%, rgba(var(--orb-color), 0.72) 48% 52%, transparent 53%),
-    linear-gradient(0deg, transparent 47%, rgba(var(--orb-color), 0.72) 48% 52%, transparent 53%),
-    radial-gradient(circle, rgba(var(--orb-color), 0.2), transparent 58%);
   transition: border-color 260ms ease, box-shadow 260ms ease;
   will-change: transform, box-shadow;
 }
@@ -72,10 +67,10 @@
   animation: orbSpin 1s linear infinite;
 }
 
-/* thinking: cyan, crosshair turns, satellite dot orbits. */
+/* Thinking: cyan glow with an orbiting satellite. */
 .orion-orb[data-orb-state="thinking"] {
   --orb-color: 109, 201, 213;
-  animation: orbSpin 3.2s linear infinite, orbGlow 1.6s ease-in-out infinite;
+  animation: orbGlow 1.6s ease-in-out infinite;
 }
 .orion-orb[data-orb-state="thinking"]::after {
   opacity: 1;

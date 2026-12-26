@@ -11,11 +11,14 @@
     <link rel="preconnect" href="https://gibs.earthdata.nasa.gov">
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%2305070c'/%3E%3Ccircle cx='32' cy='32' r='20' fill='none' stroke='%23ffffff' stroke-width='3'/%3E%3Cpath d='M32 8v48M8 32h48' stroke='%23ffffff' stroke-width='2'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/cesium@1.141.0/Build/Cesium/Widgets/widgets.css">
-    <link rel="stylesheet" href="styles.css?v=20261111-runtime2">
-    <link rel="stylesheet" href="orion-onboarding.css?v=20261110-reliability1">
-    <link rel="stylesheet" href="orion-workspace.css?v=20261110-reliability1">
-    <link rel="stylesheet" href="orion-shell.css?v=20261111-shell4">
-    <link rel="stylesheet" href="orion-orb.css?v=20261110-orb1">
+    <link rel="stylesheet" href="styles.css?v=20261205-weather-panel">
+    <link rel="stylesheet" href="orion-onboarding.css?v=20261205-dialog-layout">
+    <link rel="stylesheet" href="orion-workspace.css?v=20261205-weather-panel">
+    <link rel="stylesheet" href="orion-shell.css?v=20261205-tools">
+    <link rel="stylesheet" href="orion-orb.css?v=20261205-mark">
+    <link rel="icon" type="image/png" sizes="32x32" href="assets/orion-favicon.png">
+    <link rel="icon" type="image/svg+xml" href="assets/orion-mark.svg">
+    <link rel="apple-touch-icon" href="assets/orion-touch-icon.png">
   </head>
   <body>
     <div class="bg" id="orionLoadingScreen">
@@ -25,6 +28,7 @@
             <div class="visual visual1"></div>
         </div>
         <div class="logo-area">
+            <img class="loading-brand-mark" src="assets/orion-mark.svg" width="44" height="44" alt="">
             <div class="eyebrow">Orbital Intelligence Platform</div>
             <div class="title-wrap">
                 <div class="title">Project Orion</div>
@@ -155,23 +159,29 @@
           <label class="scan-control weather-map-control" for="weatherMapModeSelect">
             <span>Mode</span>
             <select id="weatherMapModeSelect">
-              <option value="satellite" selected>Satellite visible + global IR</option>
-              <option value="satellite-hd">Satellite HD</option>
-              <option value="infrared">Satellite infrared + global IR</option>
-              <option value="satellite-global">Satellite infrared · Global</option>
-              <option value="radar">Radar · US</option>
-              <option value="precipitation">Precipitation</option>
-              <option value="wind">Wind</option>
-              <option value="temperature">Temperature</option>
-              <option value="humidity">Humidity</option>
-              <option value="pressure">Pressure</option>
-              <option value="gusts">Wind gusts</option>
-              <option value="feels-like">Feels like</option>
-              <option value="wet-bulb">Wet-bulb temperature</option>
-              <option value="dewpoint">Dew point</option>
-              <option value="clouds">Cloud cover</option>
-              <option value="rain">Rain</option>
-              <option value="snow">Snowfall</option>
+              <optgroup label="Satellite and radar">
+                <option value="satellite" selected>Satellite visible + global IR</option>
+                <option value="satellite-hd">Satellite HD</option>
+                <option value="infrared">Satellite infrared + global IR</option>
+                <option value="satellite-global">Satellite infrared · Global</option>
+                <option value="radar">Radar · US</option>
+              </optgroup>
+              <optgroup label="Wind and precipitation">
+                <option value="wind">Wind</option>
+                <option value="gusts">Wind gusts</option>
+                <option value="precipitation">Precipitation</option>
+                <option value="rain">Rain</option>
+                <option value="snow">Snowfall</option>
+              </optgroup>
+              <optgroup label="Temperature and atmosphere">
+                <option value="temperature">Temperature</option>
+                <option value="feels-like">Feels like</option>
+                <option value="wet-bulb">Wet-bulb temperature</option>
+                <option value="humidity">Humidity</option>
+                <option value="dewpoint">Dew point</option>
+                <option value="pressure">Pressure</option>
+                <option value="clouds">Cloud cover</option>
+              </optgroup>
             </select>
           </label>
           <label class="scan-control weather-map-control" id="forecastModelControl" for="forecastModel" hidden>
@@ -189,7 +199,7 @@
 
         <div class="action-row">
           <button class="ghost-command" id="compareToggle" type="button">Split compare</button>
-          <button class="ghost-command" id="homeButton" type="button">Orbit reset</button>
+          <button class="ghost-command" id="homeButton" type="button" hidden>Orbit reset</button>
         </div>
 
         <div class="tracking-block">
@@ -471,10 +481,10 @@
         <div class="timeline-body">
 
         <div class="timeline-mode-row" aria-label="Timeline cadence">
-          <button class="timeline-mode" id="timelineLoop" type="button" aria-pressed="true">Loop on</button>
-          <button class="timeline-mode" id="weatherLatest" type="button">Latest</button>
-          <button class="timeline-mode active" id="timelineModeHourly" type="button" data-icon="H">Hourly</button>
-          <button class="timeline-mode" id="timelineModeUpdates" type="button" data-icon="U">Updates</button>
+          <button class="timeline-mode" id="timelineLoop" type="button" aria-pressed="true" aria-label="Loop playback" title="Loop playback"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2 4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4m14-1v2a3 3 0 0 1-3 3H3"/></svg></button>
+          <button class="timeline-mode" id="weatherLatest" type="button" aria-label="Jump to latest imagery" title="Jump to latest imagery"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 5 10 7-10 7zM19 5v14"/></svg></button>
+          <button class="timeline-mode active" id="timelineModeHourly" type="button" aria-pressed="true" aria-label="Hourly cadence" title="Hourly cadence"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></button>
+          <button class="timeline-mode" id="timelineModeUpdates" type="button" aria-pressed="false" aria-label="Provider update cadence" title="Provider update cadence"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h4l3-7 5 14 3-7h5"/></svg></button>
         </div>
 
         <div id="frameBufferStatus" role="status" aria-live="polite"></div>
@@ -489,9 +499,9 @@
 
         <div class="playback-row">
           <div class="transport-controls" aria-label="Playback buttons">
-            <button class="transport-button" id="prevDay" type="button" aria-label="Previous hour" data-icon="<">1H</button>
-            <button class="transport-button primary" id="playPause" type="button" aria-label="Play timeline" data-icon=">">PLAY</button>
-            <button class="transport-button" id="nextDay" type="button" aria-label="Next hour" data-icon=">">1H</button>
+            <button class="transport-button" id="prevDay" type="button" aria-label="Previous hour" title="Previous hour"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m18 5-11 7 11 7zM4 5v14"/></svg></button>
+            <button class="transport-button primary" id="playPause" type="button" data-playback="play" aria-label="Play timeline" title="Play timeline"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path data-glyph="play" d="m8 5 12 7-12 7z"/><path data-glyph="pause" d="M9 5v14m6-14v14"/><path data-glyph="cancel" d="m6 6 12 12M18 6 6 18"/></svg></button>
+            <button class="transport-button" id="nextDay" type="button" aria-label="Next hour" title="Next hour"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 5 11 7-11 7zM20 5v14"/></svg></button>
           </div>
           <label class="speed-control" for="speedSelect">
             <span>Speed</span>
@@ -514,8 +524,9 @@
             <strong id="compareDateLabel">--</strong>
           </div>
           <input id="compareRange" type="range" min="0" max="720" step="1" value="552" aria-label="Comparison time">
+          <label class="split-control">View <select id="comparePresentation"><option value="swipe">Swipe</option><option value="opacity">Opacity</option><option value="lens">Lens (3D)</option></select></label>
           <label class="split-control" for="splitRange">
-            <span>Split</span>
+            <span id="compareAmountLabel">Split</span>
             <input id="splitRange" type="range" min="0.15" max="0.85" step="0.01" value="0.5">
           </label>
         </div>
@@ -539,7 +550,11 @@
         </div>
       </section>
 
-      <div class="split-divider" id="splitDivider" hidden aria-hidden="true"></div>
+      <div class="split-divider" id="splitDivider" hidden>
+        <div class="split-handle" id="splitHandle" role="slider" tabindex="0" aria-label="Imagery comparison split"
+             aria-valuemin="15" aria-valuemax="85" aria-valuenow="50"><span aria-hidden="true">‹ ›</span></div>
+      </div>
+      <button id="hudRestoreButton" class="hud-restore-button" type="button" hidden>Show panels</button>
       <div class="toast" id="toast" role="status" aria-live="polite"></div>
       <div id="cesiumCredit" class="cesium-credit"></div>
     </main>
@@ -569,18 +584,21 @@
     <script src="orion-session.js?v=20261110-reliability1"></script>
     <script src="orion-verification.js?v=20261110-reliability1"></script>
     <script src="loading_screen.js?v=20261111-shell4"></script>
-    <script src="orion-onboarding.js?v=20261110-reliability1"></script>
+    <script src="orion-onboarding.js?v=20261205-dialog-layout"></script>
     <script src="orion-texture-manager.js?v=20261110-reliability1"></script>
-    <script src="cameranet_frontend.js?v=20261111-runtime2" defer></script>
+    <script src="cameranet_frontend.js?v=20261205-camera-playback" defer></script>
     <script src="orion-wind.js?v=20261110-reliability1"></script>
     <script src="orion-frame-buffer.js?v=20261111-runtime2"></script>
     <script src="orion-marine.js?v=20261110-reliability1"></script>
     <script src="orion-weather.js?v=20261110-reliability1"></script>
     <script src="orion-hazards.js?v=20261110-reliability1"></script>
     <script src="orion-camera.js?v=20261110-reliability1"></script>
-    <script src="app.js?v=20261111-runtime2" defer></script>
+    <script src="app.js?v=20261205-tools" defer></script>
     <script src="orion-workspace.js?v=20261111-shell4"></script>
-    <script src="orion-shell.js?v=20261111-shell4"></script>
+    <script src="orion-local-api.generated.js?v=1"></script>
+    <script src="orion-replay-bundle.js?v=1"></script>
+    <script src="orion-map-tools.js?v=20261205-offline-replay"></script>
+    <script src="orion-shell.js?v=20261205-replay"></script>
     <script src="orion-orb.js?v=20261110-orb1"></script>
   </body>
 </html>

@@ -6,6 +6,7 @@ import math
 import os
 import shutil
 import time
+import tempfile
 
 os.environ.setdefault("ORION_SYNTHETIC_INTEL", "0")
 
@@ -311,7 +312,8 @@ def build_camera_tile_payloads(cameras, tile_degrees=CAMERA_TILE_DEGREES):
     return tiles, payloads
 
 
-def write_camera_catalog(payload, out_dir=OUT):
+def write_camera_catalog(payload, out_dir=None):
+    out_dir = OUT if out_dir is None else out_dir
     cameras = payload.get("cameras") or []
     tiles, tile_payloads = build_camera_tile_payloads(cameras)
     tile_dir = out_dir / "camera-tiles"
@@ -343,7 +345,7 @@ def build_intel():
         "volumetricWeather": orion_server.nws_weather_volume_payload,
         "lightning": orion_server.nws_lightning_payload,
         "underseaCables": orion_server.submarine_cables_payload,
-        "powerGrid": lambda force=False: fetch_openinframap_global_power(),
+        "powerGrid": lambda force=False: fetch_openinframap_global_power(OUT / "intel" / "powerGrid.pmtiles"),
     }
     layers = [
         "liveShips",
@@ -380,16 +382,70 @@ def build_intel():
         write_json(OUT / "intel" / f"{layer}.json", payload)
 
 
+def publish_snapshots(output, build):
+    """Stage a full build and keep the existing files until validation succeeds."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".orion-pages-", dir=output.parent) as directory:
+        staging = Path(directory) / "candidate"
+        previous = Path(directory) / "previous"
+        if output.exists():
+            shutil.copytree(output, staging)
+        else:
+            staging.mkdir()
+
+        build(staging)
+        critical = ("aircraft.json", "cameras-index.json", "weather/radar.json", "satellites/stations.json",
+                    "intel/powerGrid.json")
+        manifest = {}
+        for relative in critical:
+            candidate = json.loads((staging / relative).read_text(encoding="utf-8"))
+            if not candidate.get("count"):
+                if not output.exists():
+                    raise ValueError(f"Critical snapshot is empty: {relative}")
+                candidate = json.loads((output / relative).read_text(encoding="utf-8"))
+                if not candidate.get("count"):
+                    raise ValueError(f"No usable snapshot for {relative}")
+                if relative == "cameras-index.json":
+                    shutil.copytree(output / "camera-tiles", staging / "camera-tiles", dirs_exist_ok=True)
+                    shutil.copy2(output / "cameras.json", staging / "cameras.json")
+                candidate["mode"] = "pages-stale-if-error"
+                if relative == "intel/powerGrid.json":
+                    candidate["provider_health"] = "degraded"
+                write_json(staging / relative, candidate)
+            manifest[relative] = {key: candidate.get(key) for key in ("source", "generated", "time", "mode", "count")}
+        write_json(staging / "manifest.json", {"generated": int(time.time()), "feeds": manifest})
+
+        if output.exists():
+            output.rename(previous)
+        try:
+            staging.rename(output)
+        except OSError:
+            if previous.exists():
+                previous.rename(output)
+            raise
+
+
 def main():
+    global OUT
     started = time.time()
-    build_satellites()
-    build_earthquakes()
-    build_weather_radar()
-    build_weather_fields()
-    build_wildfires()
-    build_aircraft()
-    build_cameras()
-    build_intel()
+    destination = OUT
+
+    def build(staging):
+        global OUT
+        OUT = staging
+        try:
+            build_satellites()
+            build_earthquakes()
+            build_weather_radar()
+            build_weather_fields()
+            build_wildfires()
+            build_aircraft()
+            build_cameras()
+            build_intel()
+        finally:
+            OUT = destination
+
+    publish_snapshots(destination, build)
     log(f"finished in {time.time() - started:.1f}s")
 
 
