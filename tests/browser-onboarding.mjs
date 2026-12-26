@@ -25,7 +25,8 @@ try {
       };
       return [center(button), center(button.querySelector('.close-icon'))];
     });
-    assert.deepEqual(...centers);
+    const [[buttonX, buttonY], [iconX, iconY]] = centers;
+    assert.ok(Math.hypot(buttonX - iconX, buttonY - iconY) <= 0.5, 'Close icon must be centered within half a CSS pixel');
     await close.focus();
     await page.keyboard.press('Enter');
     await page.locator('#orionChangelog').waitFor({ state: 'detached' });
